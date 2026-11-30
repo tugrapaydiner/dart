@@ -126,11 +126,11 @@ def measure_methods(
     names = list(methods)
     cuda = torch.device(device).type == "cuda"
     for repeat in range(repeats):
-        offset = repeat % len(names)
-        order = names[offset:] + names[:offset]
-        if (repeat // len(names)) % 2:
-            order = order[::-1]
         for index in rng.permutation(len(prompts)).tolist():
+            offset = (index + repeat // 2) % len(names)
+            order = names[offset:] + names[:offset]
+            if repeat % 2:
+                order.reverse()  # Each prompt runs the second repeat in the opposite order.
             for name in order:
                 synchronize(device)
                 if cuda:

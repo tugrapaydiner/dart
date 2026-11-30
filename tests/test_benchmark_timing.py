@@ -33,6 +33,43 @@ def test_warmup_is_excluded_and_method_order_rotates(monkeypatch):
     assert report["summary"]["dart"]["mean_ms"] == pytest.approx(10)
 
 
+def test_two_repeats_balance_linear_timing_drift(monkeypatch):
+    names = ("hf_greedy", "block", "tree", "adaptive")
+    clock = [0.0]
+    calls = [0, 0, 0]
+    monkeypatch.setattr(timing.time, "perf_counter", lambda: clock[0])
+
+    def run(prompt):
+        index = prompt[0]
+        slot = (calls[index] - 1) % len(names)  # Each prompt gets one reference call before the sweeps.
+        calls[index] += 1
+        clock[0] += (1 + slot) / 1_000
+        return prompt
+
+    report = timing.measure_methods(dict.fromkeys(names, run), [[0], [1], [2]], "cpu", warmup=1, repeats=2)
+    for index in range(len(calls)):
+        for name in names:
+            elapsed = [s["latency_ms"] for s in report["samples"] if s["method"] == name and s["prompt_index"] == index]
+            assert len(elapsed) == 2 and sum(elapsed) == pytest.approx(5.0)
+
+
+def test_benchmark_order_rotates_across_prompts_and_repeat_pairs():
+    names = ("hf_greedy", "fixed", "adaptive")
+    prompts = [[0], [1], [2]]
+    repeats = 2 * len(names) + 1
+    report = timing.measure_methods(dict.fromkeys(names, list), prompts, "cpu", warmup=1, repeats=repeats)
+    first_methods = []
+    for index in range(len(prompts)):
+        rows = [s for s in report["samples"] if s["prompt_index"] == index]
+        orders = [[s["method"] for s in rows if s["repeat"] == repeat] for repeat in range(repeats)]
+        for repeat in range(0, repeats - 1, 2):
+            assert orders[repeat + 1] == orders[repeat][::-1]
+        assert {order[0] for order in orders[:-1:2]} == set(names)
+        assert orders[-1] == orders[0]
+        first_methods.append(orders[0][0])
+    assert set(first_methods) == set(names)
+
+
 def test_gpu_timing_waits_for_pending_work(monkeypatch):
     clock, pending = [0.0], [0.0]
     monkeypatch.setattr(timing.time, "perf_counter", lambda: clock[0])
