@@ -122,16 +122,37 @@ def test_policy_mismatch_stops_before_saving_and_closes_controls(monkeypatch, fa
         assert engine.generate([5, 6, 7], DecodeConfig(max_new_tokens=3)).token_ids == engine.target.greedy_generate([5, 6, 7], 3)
 
 
-@pytest.mark.parametrize("case", ["no_ngram", "disabled_ngram", "residency", "replay", "invalid_bool", "norm"])
+@pytest.mark.parametrize("use_null", [False, True])
+def test_fixed_controls_have_their_own_enabled_lane(monkeypatch, use_null):
+    observed = []
+    generate = DartEngine.generate
+    with build_engine() as engine:
+        if use_null:
+            engine.drafter = NullDrafter()
+        config = replace(engine.default_decode_config, allowed_lanes=["target_only"])
+        with torch.no_grad():
+            engine.target.model.lm_head.weight.zero_()
+
+        def record(self, ids, cfg):
+            result = generate(self, ids, cfg)
+            if self is not engine and self.drafter.name == "ngram":
+                observed.append(result.metadata["draft_tokens_proposed"])
+            return result
+
+        monkeypatch.setattr(DartEngine, "generate", record)
+        report = corpus_bench.benchmark_corpus(engine, records(), config, compare_policies=True,
+                                               profile=False, warmup=1, repeats=2)
+        assert set(report["policy_controls"]) == CONTROLS and max(observed) > 0
+        assert report["correctness"]["summary"]["draft_tokens_proposed"] == 0
+        assert config.allowed_lanes == ["target_only"]
+
+
+@pytest.mark.parametrize("case", ["residency", "replay", "invalid_bool", "norm"])
 def test_unsupported_policy_comparisons_fail_before_generation(monkeypatch, case):
     monkeypatch.setattr(corpus_bench, "evaluate_corpus", lambda *a, **k: pytest.fail("unexpected generation"))
     with build_engine() as engine:
         config = engine.default_decode_config
-        if case == "no_ngram":
-            engine.drafter = NullDrafter()
-        elif case == "disabled_ngram":
-            config = replace(config, allowed_lanes=["target_only"])
-        elif case == "residency":
+        if case == "residency":
             config = replace(config, full_kv_residency="cpu_pinned")
         elif case == "replay":
             engine.target.uses_replay_cache = True

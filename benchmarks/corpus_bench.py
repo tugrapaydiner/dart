@@ -69,8 +69,8 @@ def _policy_settings(engine: DartEngine, config: DecodeConfig) -> dict:
     if config.mode != "exact" or config.full_kv_residency != "gpu":
         raise ValueError("policy comparisons require exact mode and resident target KV")
     drafter = engine.lanes.get("ngram") if engine.lanes is not None else engine.drafter
-    if type(drafter) is not NGramDrafter or (config.allowed_lanes is not None and "ngram" not in config.allowed_lanes):
-        raise ValueError("policy comparisons require an enabled ngram lane")
+    if type(drafter) is not NGramDrafter:
+        drafter = NGramDrafter()  # Controls use standard lookup when the primary has another drafter.
     ngram = {key: getattr(drafter, key) for key in ("min_ngram", "max_ngram", "tree_width", "max_scan")}
     return {name: {"draft_len": length, "verifier": verifier, "ngram": dict(ngram), "scheduler": None}
             for name, (length, verifier) in POLICY_CONTROLS.items()}
@@ -87,7 +87,7 @@ def benchmark_corpus(
     hf_static_capacity: int | None = None,
     hf_persistent_capacity: int | None = None,
 ) -> dict:
-    """Repeated comparisons; optional fixed/time controls share the target and n-gram settings."""
+    """Compare full requests. Fixed and timed controls share the target and use their own n-gram lanes."""
     if type(warmup) is not int or type(repeats) is not int or warmup < 1 or repeats < 2:
         raise ValueError("use warmup >= 1 and repeats >= 2")
     if type(seed) is not int or seed < 0:
@@ -98,9 +98,11 @@ def benchmark_corpus(
         raise ValueError("compare_policies must be a boolean")
     if compare_policies and norm_control is not None:
         raise ValueError("policy comparisons cannot use a norm control")
-    if engine.verifier_name != "block":
-        raise ValueError("corpus benchmarking requires the block verifier")
     target = engine.target
+    if engine.verifier_name not in ("block", "tree"):
+        raise ValueError("corpus benchmarking requires a block or tree verifier")
+    if engine.verifier_name == "tree" and getattr(target, "uses_replay_cache", False):
+        raise ValueError("the tree verifier requires eager execution")
     config = config or engine.default_decode_config or DecodeConfig()
     config.validate()
     policy_settings = _policy_settings(engine, config) if compare_policies else {}
@@ -108,7 +110,8 @@ def benchmark_corpus(
         if profile:
             raise ValueError("norm controls require profile=False; capture separate decode traces")
         if (
-            norm_control.verifier_name != "block" or engine.scheduler is not None or norm_control.scheduler is not None
+            engine.verifier_name != "block" or norm_control.verifier_name != "block"
+            or engine.scheduler is not None or norm_control.scheduler is not None
             or type(engine.drafter) is not NGramDrafter or type(norm_control.drafter) is not NGramDrafter
             or vars(engine.drafter) != vars(norm_control.drafter)
             or target.record_hidden != norm_control.target.record_hidden
@@ -187,7 +190,8 @@ def benchmark_corpus(
                 }
             control = stack.enter_context(DartEngine(target, verifier=settings["verifier"], owns_drafters=True, **options))
             profile_engines[name] = control
-            control_configs = {key: replace(cfg, draft_len=settings["draft_len"]) for key, cfg in configs.items()}
+            control_configs = {key: replace(cfg, draft_len=settings["draft_len"], allowed_lanes=None)
+                               for key, cfg in configs.items()}
             methods[name] = lambda prompt, control=control, configs=control_configs: control.generate(prompt, configs[tuple(prompt)])
         if norm_control is not None:
             methods[NORM_CONTROL] = lambda prompt: norm_control.generate(prompt, configs[tuple(prompt)])
@@ -216,6 +220,7 @@ def benchmark_corpus(
                 "record_hidden_by_method": hidden_settings,
                 "normalization_control": NORM_CONTROL if norm_control is not None else None,
                 "policy_controls": policy_settings,
+                "default_verifier": engine.verifier_name,
             })
         profile_report = None
         if profile:
@@ -239,6 +244,7 @@ def benchmark_corpus(
                              *policy_settings, *([NORM_CONTROL] if norm_control is not None else [])],
         "normalization_control": NORM_CONTROL if norm_control is not None else None,
         "policy_controls": policy_settings,
+        "default_verifier": engine.verifier_name,
         "lookup_scope": "native HF lookup; prompt must not end in EOS; reserve draft length minus one extra context positions",
         "timing_scope": "token ids through generation and output decoding; loading, tokenization, correctness and warm-up excluded",
         "acceptance_scope": "one separate full-output correctness pass",

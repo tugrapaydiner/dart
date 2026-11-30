@@ -74,6 +74,63 @@ def policy_model(tmp_path, monkeypatch):
     return directory, built, outputs
 
 
+@pytest.mark.parametrize("command", ["check", "bench"])
+def test_lookup_costs_drive_checked_tree_requests(policy_model, tmp_path, monkeypatch, command):
+    from dart.drafters.adaptive_lookup import AdaptiveLookupDrafter
+
+    directory, built, outputs = policy_model
+    tables = {"block_costs": {"1": 2}, "tree_costs": {str(i): 1 for i in range(3, 17)}}
+    costs, out = tmp_path / "costs.json", tmp_path / "report.json"
+    costs.write_text(json.dumps(tables), encoding="utf-8")
+    trees = []
+    propose = AdaptiveLookupDrafter.propose_tree
+
+    def capture(self, committed, max_tokens, **kwargs):
+        tree = propose(self, committed, max_tokens, **kwargs)
+        trees.append(tree)
+        return tree
+
+    monkeypatch.setattr(AdaptiveLookupDrafter, "propose_tree", capture)
+    extra = ["--policy", "adaptive_lookup"] if command == "check" else ["--compare-policies", "--warmup", "1", "--repeats", "2"]
+    assert cli.main([command, "--model", str(directory), "--lookup-costs", str(costs), "--out", str(out), *extra]) == 0
+    report = json.loads(out.read_text())
+    assert len(built) == 1 and built[0]._closed and isinstance(built[0].drafter, AdaptiveLookupDrafter)
+    assert report["preset"]["lanes"] == {"adaptive_lookup": tables}
+    assert report["preset"]["verifier"] == "tree" and report["preset"]["target"]["attn_implementation"] == "eager"
+    assert report["preset"]["decode"]["max_tree_nodes"] == 15
+    assert any(t.parent.count(-1) > 1 for t in trees)
+    assert all(len(t) <= 15 for t in trees)
+    checks = report if command == "check" else report["correctness"]
+    assert checks["summary"]["exact_match_rate"] == 1 and all(len(z.token_ids) == 24 for z in outputs)
+    if command == "bench":
+        assert {"fixed8", "tree8", "time4"} <= set(report["baseline_methods"])
+        assert report["profile"]["summary"]["dart"]["verify_input_positions"] > 0
+        partial = json.loads(out.with_suffix(".timing.json").read_text())
+        assert partial["preset"] == report["preset"]
+        assert all(s["output_hash"] == checks["outputs"][s["prompt_index"]]["output_hash"] for s in report["timing"]["samples"])
+
+
+@pytest.mark.parametrize("content, policy, message", [
+    (None, "adaptive_lookup", "lookup-costs"), ('{"block_costs":{"1":1}}', "time", "adaptive_lookup"),
+    ('{"block_costs":{"01":1}}', None, "row counts"), ('{"block_costs":{"1":0}}', None, "positive"),
+    ('{"block_costs":{"2":1}}', None, "one row"), ('{"block_costs":{"1":1,"1":2}}', None, "duplicate"),
+    ('{"block_costs":{"1":1},"other":{}}', None, "block_costs"),
+    (json.dumps({"block_costs": {"1": 10**400}}), None, "positive"),
+])
+def test_invalid_lookup_costs_fail_before_loading(policy_model, tmp_path, capsys, content, policy, message):
+    directory, built, _ = policy_model
+    args = ["check", "--model", str(directory)]
+    if policy:
+        args.extend(["--policy", policy])
+    if content is not None:
+        path = tmp_path / "bad.json"
+        path.write_text(content, encoding="utf-8")
+        args.extend(["--lookup-costs", str(path)])
+    with pytest.raises(SystemExit) as error:
+        cli.main(args)
+    assert error.value.code == 2 and message in capsys.readouterr().err and not built
+
+
 @pytest.mark.parametrize("policy, scheduler", [("time", TimeScheduler), ("cost_table", CostTableScheduler)])
 def test_check_runs_the_selected_policy_against_hf(policy_model, tmp_path, policy, scheduler):
     directory, built, outputs = policy_model

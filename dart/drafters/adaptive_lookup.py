@@ -2,28 +2,42 @@
 
 from __future__ import annotations
 
-import math
 from collections import defaultdict
 from collections.abc import Collection, Mapping
 from numbers import Real
+from sys import float_info
 from threading import local
 
 from dart.verification.tree_verify import DraftTree
 
 _MAX_ROOTS = 15
+_ROW_KEYS = {str(rows): rows for rows in range(1, 17)}
 
 
-def _costs(values: Mapping[int, float], minimum_rows: int) -> dict[int, float]:
+def _costs(values: Mapping, minimum_rows: int) -> dict[int, float]:
     if not isinstance(values, Mapping):
         raise ValueError("verification costs must map row counts to elapsed times")
     result = {}
-    for rows, cost in values.items():
+    for key, cost in values.items():
+        rows = _ROW_KEYS.get(key, key)  # JSON object keys are strings.
         if type(rows) is not int or not minimum_rows <= rows <= 16:
             raise ValueError(f"verification costs require integer row counts from {minimum_rows} to 16")
-        if isinstance(cost, bool) or not isinstance(cost, Real) or not math.isfinite(cost) or cost <= 0:
+        if rows in result:
+            raise ValueError(f"duplicate verification cost for {rows} rows")
+        if isinstance(cost, bool) or not isinstance(cost, Real) or not 0 < cost <= float_info.max or float(cost) == 0:
             raise ValueError("verification costs must be positive and finite")
         result[rows] = float(cost)
     return result
+
+
+def lookup_cost_tables(tables: Mapping | None) -> dict[str, dict[int, float]]:
+    """Validate measured costs and normalize row keys from Python or JSON."""
+    if not isinstance(tables, Mapping) or "block_costs" not in tables or tables.keys() - {"block_costs", "tree_costs"}:
+        raise ValueError("lookup costs require block_costs and optional tree_costs")
+    block = _costs(tables["block_costs"], 1)
+    if 1 not in block:
+        raise ValueError("block_costs must include one row for greedy decoding")
+    return {"block_costs": block, "tree_costs": _costs(tables.get("tree_costs", {}), 3)}
 
 
 class _History:
@@ -133,12 +147,11 @@ class AdaptiveLookupDrafter:
     name = "adaptive_lookup"
     requires_entropy = False
 
-    def __init__(self, block_costs: Mapping[int, float], tree_costs: Mapping[int, float], *,
+    def __init__(self, block_costs: Mapping[int | str, float], tree_costs: Mapping[int | str, float], *,
                  max_history: int = 1024, eos_token_ids: Collection[int] = ()) -> None:
-        self._block = _costs(block_costs, 1)
-        self._tree = _costs(tree_costs, 3)
-        if 1 not in self._block:
-            raise ValueError("block_costs must include one row for greedy decoding")
+        tables = lookup_cost_tables({"block_costs": block_costs, "tree_costs": tree_costs})
+        self._block = tables["block_costs"]
+        self._tree = tables["tree_costs"]
         if type(max_history) is not int or not 1 <= max_history <= 1024:
             raise ValueError("max_history must be an integer from 1 to 1024")
         self._max_history = max_history

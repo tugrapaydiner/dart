@@ -37,8 +37,10 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
         command.add_argument("--native-rms-norm", action="store_true", help="use PyTorch RMSNorm for float32 Llama layers")
     for command in (check, bench):
-        command.add_argument("--policy", choices=("fixed", "time", "cost_table"),
+        command.add_argument("--policy", choices=("fixed", "time", "cost_table", "adaptive_lookup"),
                              help="model policy (default: fixed); cost_table tries block/tree drafts")
+        command.add_argument("--lookup-costs", metavar="FILE",
+                             help="select adaptive lookup using local JSON block_costs and optional tree_costs, keyed by row count")
         command.add_argument("--norm-control", action="store_true", help="compare with original RMSNorm; requires --native-rms-norm")
         command.add_argument("--corpus", help="versioned corpus directory; otherwise generate the fixed pilot")
         command.add_argument("--split", choices=("train", "validation", "test"), default="validation")
@@ -80,6 +82,17 @@ def _records(args, target):
     return sorted(records, key=lambda record: record.id), manifest
 
 
+def _read_lookup_costs(path):
+    def unique(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("duplicate key in lookup costs JSON")
+        return values
+
+    with Path(path).open(encoding="utf-8-sig") as stream:
+        return json.load(stream, object_pairs_hook=unique)
+
+
 def _run(args) -> int:
     import torch
 
@@ -88,7 +101,11 @@ def _run(args) -> int:
     from dart.presets import supra_config
     from dart.runtime.factory import build_engine
 
-    policy = args.policy or "fixed"
+    policy = args.policy or ("adaptive_lookup" if args.lookup_costs is not None else "fixed")
+    if policy == "adaptive_lookup" and args.lookup_costs is None:
+        raise ValueError("adaptive_lookup requires --lookup-costs FILE")
+    if args.lookup_costs is not None and policy != "adaptive_lookup":
+        raise ValueError("--lookup-costs requires the adaptive_lookup policy")
     if args.norm_control and not args.native_rms_norm:
         raise ValueError("norm-control requires native-rms-norm")
     if args.command == "bench" and args.norm_control and not args.skip_profile:
@@ -113,7 +130,8 @@ def _run(args) -> int:
     timing_output = output.with_suffix(".timing.json")
     if args.command == "bench" and timing_output.exists():
         raise FileExistsError(f"timing output already exists: {timing_output}")
-    config = supra_config(args.model, args.device, native_rms_norm=args.native_rms_norm, policy=policy)
+    costs = _read_lookup_costs(args.lookup_costs) if args.lookup_costs is not None else None
+    config = supra_config(args.model, args.device, native_rms_norm=args.native_rms_norm, policy=policy, lookup_costs=costs)
 
     def progress(done, total):
         if done % 8 == 0 or done == total:
@@ -121,7 +139,10 @@ def _run(args) -> int:
 
     with ExitStack() as stack:
         engine = stack.enter_context(build_engine(config))
-        control = stack.enter_context(build_engine(supra_config(args.model, args.device))) if args.norm_control else None
+        control = None
+        if args.norm_control:
+            original_target = {k: v for k, v in config["target"].items() if k != "native_rms_norm"}
+            control = stack.enter_context(build_engine({**config, "target": original_target}))
         records, manifest = _records(args, engine.target)
         fingerprint = target_fingerprint(engine.target)
         metadata = {
@@ -212,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "check" and args.synthetic and args.policy is not None:
             raise ValueError("--policy requires --model")
+        if args.command == "check" and args.synthetic and args.lookup_costs is not None:
+            raise ValueError("--lookup-costs requires --model")
         if args.command == "check" and args.execution is not None and not args.synthetic:
             raise ValueError("--execution requires --synthetic")
         if args.command == "check" and args.state and not args.synthetic:
