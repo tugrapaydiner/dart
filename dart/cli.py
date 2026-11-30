@@ -22,6 +22,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("check", help="compare complete outputs with HF greedy")
     bench = commands.add_parser("bench", help="repeat latency comparisons and separate phase profiling")
+    calibrate = commands.add_parser("calibrate", help="measure a local verifier cost table for adaptive lookup")
     demo = commands.add_parser("demo", help="serve the comparison page on localhost")
     source = check.add_mutually_exclusive_group(required=True)
     source.add_argument("--model", help="existing local Supra-50M model directory")
@@ -31,11 +32,15 @@ def _parser() -> argparse.ArgumentParser:
                        help="synthetic CPU backend; defaults to eager, or the saved backend with --replay")
     check.add_argument("--reduce", type=int, nargs="?", const=32, metavar="N",
                        help="shrink a state failure with 2-32 checks (default: 32); requires --synthetic --state")
-    for command in (check, bench, demo):
+    for command in (check, bench, calibrate, demo):
         if command is not check:
             command.add_argument("--model", required=True, help="existing local Supra-50M model directory")
         command.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
         command.add_argument("--native-rms-norm", action="store_true", help="use PyTorch RMSNorm for float32 Llama layers")
+    calibrate.add_argument("--prompt-file", required=True, help="local UTF-8 prompt with room for 16 verifier rows")
+    calibrate.add_argument("--out", required=True, help="new JSON file for --lookup-costs")
+    calibrate.add_argument("--repeats", type=int, default=3, help="measured passes after one warm-up, 1-100 (default: 3)")
+    calibrate.add_argument("--seed", type=int, default=17, help="seed for draft IDs and shape order (default: 17)")
     for command in (check, bench):
         command.add_argument("--policy", choices=("fixed", "time", "cost_table", "adaptive_lookup"),
                              help="model policy (default: fixed); cost_table tries block/tree drafts")
@@ -231,6 +236,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "calibrate":
+            from benchmarks.lookup_calibration import run
+
+            return run(args)
         if args.command == "check" and args.synthetic and args.policy is not None:
             raise ValueError("--policy requires --model")
         if args.command == "check" and args.synthetic and args.lookup_costs is not None:
