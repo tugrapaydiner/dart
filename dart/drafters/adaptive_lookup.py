@@ -11,6 +11,7 @@ from threading import local
 from dart.verification.tree_verify import DraftTree
 
 _MAX_ROOTS = 15
+_ROOT_WIDTHS = {f"roots{n}": n for n in (2, 4, 8, _MAX_ROOTS)}
 _ROW_KEYS = {str(rows): rows for rows in range(1, 17)}
 
 
@@ -46,10 +47,12 @@ class _History:
         self.tokens: list[int] = []
         self.positions: dict[int, list[int]] = defaultdict(list)
         self.roots: list[int] = []
+        self.root_hits = [0] * _MAX_ROOTS
+        self.root_trials = 0
         self.survival = defaultdict(lambda: [0, 0])
         self.pending = []
         self.context = (0, False)
-        self.offers = {}
+        self.copies = {}
 
     def _rank_root(self, token: int, count: int) -> None:
         roots = self.roots
@@ -85,25 +88,37 @@ class _History:
                 return length, branches
         return 0, []
 
-    def _offers(self):
+    def _copy_offers(self):
         length, branches = self._continuations()
         context = (min(length, 2), len(branches) == 2)
-        if branches:
-            paths = []
-            for branch in branches:
-                stop = next((i for i, token in enumerate(branch) if token in self.eos), len(branch))
-                if stop:
-                    paths.append(branch[:stop])  # A matching EOS already ends the target step.
-            offers = {f"copy{n}": (paths[0][:n],) for n in (2, 4, 8) if paths}
-            pair = tuple(dict.fromkeys(path[:4] for path in paths))
-            if len(pair) == 2:
-                offers["pair"] = pair
-        else:
-            roots = [(t,) for t in self.roots]
-            offers = {f"roots{n}": tuple(roots[:n]) for n in (2, 4, 8, _MAX_ROOTS) if roots}
+        if not branches:
+            return context, {}
+        paths = []
+        for branch in branches:
+            stop = next((i for i, token in enumerate(branch) if token in self.eos), len(branch))
+            if stop:
+                paths.append(branch[:stop])  # A matching EOS already ends the target step.
+        offers = {f"copy{n}": (paths[0][:n],) for n in (2, 4, 8) if paths}
+        pair = tuple(dict.fromkeys(path[:4] for path in paths))
+        if len(pair) == 2:
+            offers["pair"] = pair
         return context, offers
 
+    def offers(self):
+        if self.context[0] or not self.roots:
+            return self.copies
+        roots = tuple((token,) for token in self.roots)
+        return {name: roots[:width] for name, width in _ROOT_WIDTHS.items()}
+
     def append(self, token: int) -> None:
+        if not self.context[0] and self.roots:
+            self.root_trials += 1
+            try:
+                rank = self.roots.index(token)  # Use the ranking that made the offer.
+            except ValueError:
+                pass
+            else:
+                self.root_hits[rank] += 1
         pending = []
         for context, name, depth, paths in self.pending:
             hits = [p for p in paths if p[0] == token]
@@ -118,11 +133,16 @@ class _History:
         positions.append(len(self.tokens))
         self._rank_root(token, len(positions))
         self.tokens.append(token)
-        self.context, self.offers = self._offers()
-        pending.extend((self.context, name, 1, paths) for name, paths in self.offers.items())
+        self.context, self.copies = self._copy_offers()
+        pending.extend((self.context, name, 1, paths) for name, paths in self.copies.items())
         self.pending = pending
 
     def expected_advance(self, name, depth):
+        if not self.context[0]:
+            hits = sum(self.root_hits[:_ROOT_WIDTHS[name]])
+            trials = self.root_trials + 1
+            prior = (hits + 0.5) / trials
+            return 1.0 + (hits + prior) / trials
         survival = advance = 1.0
         for step in range(1, depth + 1):
             hits, seen = self.survival.get((None, name, step), (0, 0))
@@ -185,7 +205,7 @@ class AdaptiveLookupDrafter:
 
         best = (self._block[1], 1)
         choice = ()
-        for name, branches in history.offers.items():
+        for name, branches in history.offers().items():
             paths = tuple(dict.fromkeys(path[:max_tokens] for path in branches))
             depth = max(map(len, paths))
             nodes = len({path[:i] for path in paths for i in range(1, len(path) + 1)})

@@ -4,7 +4,7 @@ from threading import Barrier
 
 import pytest
 
-from dart.drafters.adaptive_lookup import AdaptiveLookupDrafter
+from dart.drafters.adaptive_lookup import AdaptiveLookupDrafter, _History
 from dart.runtime.engine import DartEngine
 from dart.runtime.factory import build_engine
 from dart.runtime.types import DecodeConfig
@@ -44,6 +44,47 @@ def test_frequent_roots_follow_promotions_and_recency_ties(width):
             latest = {token: i for i, token in enumerate(tokens) if token != 99}
             expected = sorted(latest, key=lambda token: (counts[token], latest[token]), reverse=True)[:width]
             assert drafter.propose_tree(tokens, 1) == DraftTree(expected, [-1] * width)
+    finally:
+        drafter.finish_request()
+
+
+def test_fan_feedback_matches_explicit_offers_at_each_width():
+    def ranked(prefix):
+        counts = Counter(prefix)
+        latest = {t: i for i, t in enumerate(prefix) if t != 0}
+        return sorted(latest, key=lambda t: (counts[t], latest[t]), reverse=True)
+
+    tokens = [0, 0, *range(1, 22)]
+    for rank in range(16):
+        tokens.append(100 + rank)
+        tokens.append(ranked(tokens)[rank])
+    tokens += [210, 0, 211]
+    history = _History(frozenset({0}))
+    hits = {2: 0, 4: 0, 8: 0, 15: 0}
+    trials = 0
+    for i, token in enumerate(tokens):
+        earlier = tokens[:i]
+        roots = ranked(earlier)
+        if roots and earlier[-1] not in earlier[:-1]:
+            trials += 1
+            for width in hits:
+                hits[width] += token in roots[:width]
+        history.append(token)
+        if token not in earlier and ranked(tokens[:i + 1]):
+            for width, count in hits.items():
+                prior = (count + 0.5) / (trials + 1)
+                assert history.expected_advance(f"roots{width}", 1) == 1 + (count + prior) / (trials + 1)
+    assert list(hits.values()) == [2, 4, 8, 15]
+
+
+def test_cold_prompt_avoids_pending_fan_paths():
+    drafter = AdaptiveLookupDrafter({1: 4}, {16: 1})
+    drafter.after_prefill()
+    try:
+        tokens = list(range(40))
+        tree = drafter.propose_tree(tokens, 1)
+        assert tree == DraftTree(tokens[-15:][::-1], [-1] * 15)
+        assert drafter._request.history.pending == []
     finally:
         drafter.finish_request()
 
