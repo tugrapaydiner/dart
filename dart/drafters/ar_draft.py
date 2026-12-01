@@ -167,45 +167,47 @@ class ARDrafter:
         self.dm.crop(self._state, len(committed) - 1)
         return self.dm.forward_block(self._state, [committed[-1]])[-1]
 
-    @torch.inference_mode()
     def propose(self, committed: list[int], max_tokens: int) -> list[int]:
-        max_tokens = self._budget(committed, max_tokens)
-        if max_tokens <= 0:
-            return []
-        last_logits = self._sync(committed)
-        drafts: list[int] = []
-        for _ in range(max_tokens):
-            tok = int(torch.argmax(last_logits).item())
-            drafts.append(tok)
-            if tok in self.dm.eos_token_ids or len(drafts) == max_tokens:
-                break
-            last_logits = self.dm.forward_block(self._state, [tok])[-1]
-        self.dm.crop(self._state, len(committed))
-        self._processed = list(committed)
+        drafts, _ = self._rollout(committed, max_tokens, sampling=False)
         return drafts
 
-    @torch.inference_mode()
     def propose_with_probs(
         self, committed: list[int], max_tokens: int
+    ) -> tuple[list[int], Optional[Tensor]]:
+        return self._rollout(committed, max_tokens, sampling=True)
+
+    @torch.inference_mode()
+    def _rollout(
+        self, committed: list[int], max_tokens: int, *, sampling: bool
     ) -> tuple[list[int], Optional[Tensor]]:
         max_tokens = self._budget(committed, max_tokens)
         if max_tokens <= 0:
             return [], None
         temperature = self.sample_temperature
-        last_logits = self._sync(committed)
-        drafts: list[int] = []
-        rows: list[Tensor] = []
-        for _ in range(max_tokens):
-            q = _softmax_with_temperature(last_logits, temperature)
-            tok = int(torch.multinomial(q, 1, generator=self.gen).item())
-            drafts.append(tok)
-            rows.append(q)
-            if tok in self.dm.eos_token_ids or len(drafts) == max_tokens:
-                break
-            last_logits = self.dm.forward_block(self._state, [tok])[-1]
-        self.dm.crop(self._state, len(committed))
-        self._processed = list(committed)
-        return drafts, torch.stack(rows)
+        rng_state = self.gen.get_state() if sampling else None
+        try:
+            last_logits = self._sync(committed)
+            drafts: list[int] = []
+            rows: list[Tensor] = []
+            for _ in range(max_tokens):
+                if sampling:
+                    q = _softmax_with_temperature(last_logits, temperature)
+                    tok = int(torch.multinomial(q, 1, generator=self.gen).item())
+                    rows.append(q)
+                else:
+                    tok = int(torch.argmax(last_logits).item())
+                drafts.append(tok)
+                if tok in self.dm.eos_token_ids or len(drafts) == max_tokens:
+                    break
+                last_logits = self.dm.forward_block(self._state, [tok])[-1]
+            self.dm.crop(self._state, len(committed))
+            self._processed = list(committed)
+            return drafts, torch.stack(rows) if sampling else None
+        except BaseException:
+            self.reset()  # Rebuild from committed tokens on retry.
+            if rng_state is not None:
+                self.gen.set_state(rng_state)
+            raise
 
     def observe(self, result: VerifyResult) -> None:
         pass

@@ -186,6 +186,52 @@ def test_verified_draft_prefix_is_used_during_profiling(monkeypatch):
     assert report["samples"][0]["verify_target_calls"] > 0
 
 
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("sampling", [False, True])
+@pytest.mark.parametrize(("operation", "fail_at"), [("forward_block", 3), ("crop", 1)])
+def test_interrupted_ar_proposal_can_be_retried(monkeypatch, compressed, sampling, operation, fail_at):
+    target = build_tiny_target()
+    target.eos_token_ids = frozenset()
+    prompt = random_prompt(313, 8)
+    current = prompt + [7]
+
+    def make_drafter():
+        return CompressedKVDrafter(target, QuantSpec(window_len=16)) if compressed else ARDrafter(target)
+
+    draft, reference = make_drafter(), make_drafter()
+    propose = draft.propose_with_probs if sampling else draft.propose
+    clean = reference.propose_with_probs if sampling else reference.propose
+    propose(prompt, 1)
+    clean(prompt, 1)
+    initial_rng = draft.gen.get_state()
+    expected = clean(current, 4)
+    original = getattr(target, operation)
+    calls = 0
+
+    def interrupt(*args, **kwargs):
+        nonlocal calls
+        result = original(*args, **kwargs)
+        calls += 1
+        if calls == fail_at:
+            raise RuntimeError("interrupted draft")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(target, operation, interrupt)
+        with pytest.raises(RuntimeError, match="interrupted draft"):
+            propose(current, 4)
+    assert draft._state is None and draft._processed == []
+    assert torch.equal(draft.gen.get_state(), initial_rng)
+    actual = propose(current, 4)
+    if sampling:
+        assert actual[0] == expected[0]
+        torch.testing.assert_close(actual[1], expected[1])
+    else:
+        assert actual == expected
+    assert torch.equal(draft.gen.get_state(), reference.gen.get_state())
+    assert draft._state.seq_len == len(current)
+
+
 @pytest.mark.parametrize("verifier", ["block", "tree"])
 def test_shared_ar_prefix_only_forwards_the_pending_token(verifier):
     target = build_tiny_target()
