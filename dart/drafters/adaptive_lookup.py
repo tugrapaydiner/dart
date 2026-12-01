@@ -12,6 +12,7 @@ from dart.verification.tree_verify import DraftTree
 
 _MAX_ROOTS = 15
 _ROOT_WIDTHS = {f"roots{n}": n for n in (2, 4, 8, _MAX_ROOTS)}
+_COPY_WIDTHS = {"copy2": 2, "copy4": 4, "copy8": 8}
 _ROW_KEYS = {str(rows): rows for rows in range(1, 17)}
 
 
@@ -98,7 +99,7 @@ class _History:
             stop = next((i for i, token in enumerate(branch) if token in self.eos), len(branch))
             if stop:
                 paths.append(branch[:stop])  # A matching EOS already ends the target step.
-        offers = {f"copy{n}": (paths[0][:n],) for n in (2, 4, 8) if paths}
+        offers = {"copy": (paths[0],)} if paths else {}
         pair = tuple(dict.fromkeys(path[:4] for path in paths))
         if len(pair) == 2:
             offers["pair"] = pair
@@ -107,6 +108,11 @@ class _History:
     def offer_shapes(self, max_tokens):
         if self.context[0]:
             for name, branches in self.copies.items():
+                if name == "copy":
+                    for label, width in _COPY_WIDTHS.items():
+                        path = branches[0][:min(width, max_tokens)]
+                        yield label, len(path), len(path), (path,)
+                    continue
                 paths = tuple(dict.fromkeys(path[:max_tokens] for path in branches))
                 depth = max(map(len, paths))
                 nodes = len({path[:i] for path in paths for i in range(1, len(path) + 1)})
@@ -149,6 +155,8 @@ class _History:
             trials = self.root_trials + 1
             prior = (hits + 0.5) / trials
             return 1.0 + (hits + prior) / trials
+        if name in _COPY_WIDTHS:
+            name = "copy"  # Shorter offers follow the same first branch.
         survival = advance = 1.0
         for step in range(1, depth + 1):
             hits, seen = self.survival.get((None, name, step), (0, 0))

@@ -127,6 +127,49 @@ def test_uses_recent_branches_and_prices_the_clipped_shape():
     assert drafter.propose(tokens, 2) == [7, 3]
 
 
+def test_copy_feedback_starts_one_record_for_the_first_branch():
+    history = _History(frozenset())
+    counts = set()
+    for token in [1, 8, 4, 1, 7, 3, 1, 8, 4, 1, 7, 3] * 3:
+        history.append(token)
+        if history.context[0]:
+            names = {name for name, *_ in history.offer_shapes(8)}
+            expected = int("copy8" in names) + int("pair" in names)
+            assert sum(depth == 1 for _, _, depth, _ in history.pending) == expected
+            counts.add(expected)
+    assert counts == {1, 2}
+
+
+def test_copy_feedback_matches_the_observed_paths():
+    history = _History(frozenset({0}))
+    tokens = [1, 8, 4, 0, 1, 7, 3, 1, 8, 4, 1, 7, 3] * 4
+    offered = []
+    hits, trials = Counter(), Counter()
+    checked = set()
+    for end, token in enumerate(tokens, 1):
+        for start, context, name, paths in offered:
+            observed = tuple(tokens[start:end])
+            depth = len(observed)
+            live = [p for p in paths if len(p) >= depth and p[:depth - 1] == observed[:-1]]
+            if live:
+                for key in ((context, name, depth), (None, name, depth)):
+                    trials[key] += 1
+                    hits[key] += any(p[:depth] == observed for p in live)
+        history.append(token)
+        if history.context[0]:
+            for name, depth, _, paths in history.offer_shapes(8):
+                survival = gain = 1.0
+                for step in range(1, depth + 1):
+                    total, here = (None, name, step), (history.context, name, step)
+                    prior = (hits[total] + 0.5) / (trials[total] + 1)
+                    survival *= (hits[here] + prior) / (trials[here] + 1)
+                    gain += survival
+                assert history.expected_advance(name, depth) == gain
+                offered.append((end, history.context, name, paths))
+                checked.add(name)
+    assert checked == {"copy2", "copy4", "copy8", "pair"}
+
+
 def test_past_matches_change_whether_a_linear_draft_is_worth_its_cost():
     drafter = AdaptiveLookupDrafter({1: 1, 2: 1.55}, {})
     assert drafter.propose([1, 2] * 13 + [1], 1) == [2]
