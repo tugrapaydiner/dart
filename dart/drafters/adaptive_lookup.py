@@ -104,11 +104,17 @@ class _History:
             offers["pair"] = pair
         return context, offers
 
-    def offers(self):
-        if self.context[0] or not self.roots:
-            return self.copies
-        roots = tuple((token,) for token in self.roots)
-        return {name: roots[:width] for name, width in _ROOT_WIDTHS.items()}
+    def offer_shapes(self, max_tokens):
+        if self.context[0]:
+            for name, branches in self.copies.items():
+                paths = tuple(dict.fromkeys(path[:max_tokens] for path in branches))
+                depth = max(map(len, paths))
+                nodes = len({path[:i] for path in paths for i in range(1, len(path) + 1)})
+                yield name, depth, nodes, paths
+        elif self.roots:
+            available = len(self.roots)
+            for name, width in _ROOT_WIDTHS.items():
+                yield name, 1, min(width, available), ()  # Each root is one node.
 
     def append(self, token: int) -> None:
         if not self.context[0] and self.roots:
@@ -205,10 +211,7 @@ class AdaptiveLookupDrafter:
 
         best = (self._block[1], 1)
         choice = ()
-        for name, branches in history.offers().items():
-            paths = tuple(dict.fromkeys(path[:max_tokens] for path in branches))
-            depth = max(map(len, paths))
-            nodes = len({path[:i] for path in paths for i in range(1, len(path) + 1)})
+        for name, depth, nodes, paths in history.offer_shapes(max_tokens):
             if nodes > max_nodes or (nodes != depth and not allow_tree):
                 continue
             cost = (self._block if nodes == depth else self._tree).get(nodes + 1)
@@ -216,6 +219,8 @@ class AdaptiveLookupDrafter:
                 rank = (cost / history.expected_advance(name, depth), nodes + 1)
                 if rank < best:
                     best, choice = rank, paths
+        if not history.context[0] and best[1] > 1:
+            return tuple((token,) for token in history.roots[:best[1] - 1])  # One row is pending.
         return choice
 
     def propose(self, committed: list[int], max_tokens: int) -> list[int]:

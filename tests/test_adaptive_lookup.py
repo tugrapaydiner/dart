@@ -89,6 +89,35 @@ def test_cold_prompt_avoids_pending_fan_paths():
         drafter.finish_request()
 
 
+@pytest.mark.parametrize("prices, cap, selected", [
+    ({16: 0.25}, 8, 0), ({3: 0.1, 16: 0.25}, 15, 2), ({16: 0.25}, 15, 15),
+])
+def test_prices_fan_before_reading_root_tokens(prices, cap, selected):
+    tokens = list(range(20))
+    roots = tokens[-15:][::-1]
+    reads = []
+
+    class CountingRoots:
+        def __len__(self):
+            return len(roots)
+
+        def __getitem__(self, key):
+            value = roots[key]
+            reads.extend(value if isinstance(key, slice) else [value])
+            return value
+
+    drafter = AdaptiveLookupDrafter({1: 4}, prices)
+    drafter.after_prefill()
+    try:
+        drafter.propose_tree(tokens, 1)
+        drafter._request.history.roots = CountingRoots()
+        expected = roots[:selected]
+        assert drafter.propose_tree(tokens, 1, max_nodes=cap) == DraftTree(expected, [-1] * selected)
+        assert reads == expected
+    finally:
+        drafter.finish_request()
+
+
 def test_uses_recent_branches_and_prices_the_clipped_shape():
     drafter = AdaptiveLookupDrafter({1: 4, 3: 1}, {3: 0.5, 5: 0.1})
     tokens = [1, 8, 4, 1, 7, 3, 1]
