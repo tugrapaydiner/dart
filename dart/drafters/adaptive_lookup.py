@@ -47,6 +47,9 @@ class _History:
         self.eos = eos
         self.tokens: list[int] = []
         self.positions: dict[int, list[int]] = defaultdict(list)
+        self._indexed: dict[int, int] = {}
+        self._tails: dict[tuple[int, ...], tuple[tuple[int, ...], ...]] = {}
+        self._indexable = True
         self.roots: list[int] = []
         self.root_hits = [0] * _MAX_ROOTS
         self.root_trials = 0
@@ -68,9 +71,28 @@ class _History:
         if len(roots) > _MAX_ROOTS:
             roots.pop()
 
+    def _index_complete_tails(self, positions):
+        tokens = self.tokens
+        token = tokens[-1]
+        scanned = self._indexed.get(token, 0)
+        while positions[scanned] + 8 < len(tokens):
+            end = positions[scanned]
+            tail = tuple(tokens[end + 1:end + 9])
+            for width in range(1, min(4, end + 1) + 1):
+                suffix = tuple(tokens[end + 1 - width:end + 1])
+                previous = self._tails.get(suffix, ())
+                if not previous or previous[0] != tail:
+                    self._tails[suffix] = (tail, *previous[:1])  # Keep the two newest distinct paths.
+            scanned += 1
+        self._indexed[token] = scanned
+        return positions[scanned:]
+
     def _continuations(self):
         tokens = self.tokens
         positions = self.positions[tokens[-1]]
+        indexed = len(positions) >= 32 and positions[-1] - positions[-3] >= 8 and self._indexable
+        if indexed:
+            positions = self._index_complete_tails(positions)
         for length in range(min(4, len(tokens) - 1), 0, -1):
             suffix = tokens[-length:]
             branches = []
@@ -85,6 +107,8 @@ class _History:
                     branches.append(path)
                     if len(branches) == 2:
                         break
+            if indexed and len(branches) < 2:
+                branches.extend(self._tails.get(tuple(suffix), ())[:2 - len(branches)])  # Recent tails are shorter.
             if branches:
                 return length, branches
         return 0, []
@@ -123,6 +147,8 @@ class _History:
                 yield name, 1, min(width, available), ()  # Each root is one node.
 
     def append(self, token: int) -> None:
+        if type(token) is not int:
+            self._indexable = False  # Some scalar IDs compare by value and hash by identity.
         if not self.context[0] and self.roots:
             self.root_trials += 1
             try:

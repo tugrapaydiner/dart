@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
+import torch
 
 from dart.drafters.adaptive_lookup import AdaptiveLookupDrafter, _History
 from dart.runtime.engine import DartEngine
@@ -168,6 +169,52 @@ def test_copy_feedback_matches_the_observed_paths():
                 offered.append((end, history.context, name, paths))
                 checked.add(name)
     assert checked == {"copy2", "copy4", "copy8", "pair"}
+
+
+def test_distinct_lookup_windows_keep_recent_paths_and_partial_tails():
+    history = _History(frozenset({0}))
+    cycle = [3, 1, 4, 0, 5, 9, 2, 6]
+    stream = cycle * 37 + [8, 1, 4, 0] + cycle * 5 + [9] * 11 + cycle * 2
+    for size, token in enumerate(stream, 1):
+        history.append(token)
+        best = (0, [])
+        for width in range(1, min(4, size - 1) + 1):
+            suffix = stream[size - width:size]
+            paths = dict.fromkeys(
+                tuple(stream[end:min(end + 8, size)])
+                for end in range(size - 1, width - 1, -1) if stream[end - width:end] == suffix
+            )
+            if paths:
+                best = (width, list(paths)[:2])
+        assert history._continuations() == best
+
+
+def test_distinct_lookup_windows_bound_repeated_tail_reads():
+    class Tokens(list):
+        reads = 0
+
+        def __getitem__(self, key):
+            if isinstance(key, slice) and key.start is not None and key.stop is not None and key.stop - key.start == 8:
+                self.reads += 1
+            return super().__getitem__(key)
+
+    history = _History(frozenset())
+    history.tokens = Tokens()
+    for token in list(range(8)) * 80:
+        history.append(token)
+    history.tokens.reads = 0
+    assert history._continuations() == (4, [tuple(range(8))])
+    assert history.tokens.reads <= 8
+
+
+def test_distinct_lookup_windows_match_scalar_prefixes():
+    history = _History(frozenset())
+    for _ in range(31):
+        for token in (torch.tensor(1), 2, 3, 4, 5, 6, 7, 8):
+            history.append(token)
+    history.append(torch.tensor(1))
+    history.append(2)
+    assert history._continuations() == (4, [(3, 4, 5, 6, 7, 8, 1, 2)])
 
 
 def test_past_matches_change_whether_a_linear_draft_is_worth_its_cost():
