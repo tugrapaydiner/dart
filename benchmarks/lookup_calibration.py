@@ -20,11 +20,29 @@ def _validate_options(repeats: int, seed: int) -> None:
         raise ValueError("use 1 to 100 repeats and a nonnegative seed")
 
 
+def _calibration_shapes(draft, block_rows, correction, bonus, outcome):
+    accepting = outcome != "reject"
+    block = [correction, *(t for t in draft if t != bonus)] if accepting else draft
+    arms = [("block_costs", DraftTree.chain(block[:n]), int(accepting and n > 0)) for n in range(block_rows)]
+    for n in range(2, 16):
+        roots = draft[:n - 1] if accepting else draft[:n]
+        row = 0
+        if accepting:
+            row = n if outcome == "accept-last" else 1  # Row zero belongs to the pending token.
+            roots.insert(row - 1, correction)
+        arms.append(("tree_costs", DraftTree(roots, [-1] * n), row))
+    return arms
+
+
 @torch.inference_mode()
 def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repeats: int = 3,
-                         seed: int = 17) -> dict[str, dict[int, float]]:
-    """Measure median verifier time in milliseconds at one prefix with a first-token rejection."""
+                         seed: int = 17, outcome: str = "reject") -> dict[str, dict[int, float]]:
+    """Measure median verifier milliseconds at one prefix. Accept modes match one draft
+    on nonempty shapes and place the matching root first or last in a sibling tree.
+    """
     _validate_options(repeats, seed)
+    if outcome not in ("reject", "accept-first", "accept-last"):
+        raise ValueError("outcome must be reject, accept-first or accept-last")
     config = target.model.config
     if getattr(target, "uses_replay_cache", False) or config._attn_implementation != "eager":
         raise ValueError("lookup calibration requires eager attention")
@@ -44,27 +62,34 @@ def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repe
     if pending in target.eos_token_ids:
         pending = eligible[0]
     correction = int(target.forward_block(state, [pending])[-1].argmax().item())
+    bonus = None
+    if outcome != "reject":
+        if correction in target.eos_token_ids:
+            target.crop(state, prefix)
+            raise ValueError("accepted calibration needs a prompt with a nonterminal correction")
+        bonus = int(target.forward_block(state, [correction])[-1].argmax().item())
     target.crop(state, prefix)
     candidates = [token for token in eligible if token != correction]
-    if len(candidates) < 15:
+    if outcome == "reject" and len(candidates) < 15:
         raise ValueError("lookup calibration needs 15 draft tokens distinct from the correction")
 
     rng = Random(seed)
-    draft = rng.sample(candidates, 15)
-    arms = [("block_costs", DraftTree(draft[:n], list(range(-1, n - 1)))) for n in range(max_block_rows)]
-    arms.extend(("tree_costs", DraftTree(draft[:n], [-1] * n)) for n in range(2, 16))
+    draft = rng.sample(candidates, min(15, len(candidates)))  # Keep the same shape order across outcomes.
+    arms = _calibration_shapes(draft, max_block_rows, correction, bonus, outcome)
     samples = {"block_costs": {}, "tree_costs": {}}
     for sweep in range(repeats + 1):
         rng.shuffle(arms)
-        for kind, tree in arms:
+        for kind, tree, row in arms:
             rows = 1 + len(tree)
             synchronize(target.device)
             start = perf_counter()
             result = verify_tree_greedy(target, state, pending, tree, compute_entropy=False)
             synchronize(target.device)
             elapsed = (perf_counter() - start) * 1000
-            if result.committed != [correction] or result.n_draft_accepted or state.seq_len != prefix + 1:
-                raise ValueError(f"{kind} at {rows} rows disagreed with the one-row target")
+            expected = [correction, bonus] if row else [correction]
+            if (result.committed != expected or result.n_draft_accepted != int(row > 0) or result.hidden_index != row
+                    or result.finished != (expected[-1] in target.eos_token_ids) or state.seq_len != prefix + len(expected)):
+                raise ValueError(f"{kind} at {rows} rows disagreed with the single-token reference")
             target.crop(state, prefix)
             if sweep:  # The first pass warms every shape.
                 samples[kind].setdefault(rows, []).append(elapsed)
@@ -85,11 +110,11 @@ def run(args) -> int:
     with build_engine(config) as engine:
         prompt_ids = engine.target.tokenizer.encode(text, add_special_tokens=True, truncation=False)
         start = perf_counter()
-        costs = measure_lookup_costs(engine.target, prompt_ids, repeats=args.repeats, seed=args.seed)
+        costs = measure_lookup_costs(engine.target, prompt_ids, repeats=args.repeats, seed=args.seed, outcome=args.outcome)
         seconds = perf_counter() - start
     payload = json.dumps(costs, indent=2, allow_nan=False) + "\n"
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as stream:
         stream.write(payload)
-    print(f"Measured 23 shapes at {len(prompt_ids)} prompt tokens in {seconds:.2f}s. Wrote {output}")
+    print(f"Measured 23 shapes ({args.outcome}) at {len(prompt_ids)} prompt tokens in {seconds:.2f}s. Wrote {output}")
     return 0
