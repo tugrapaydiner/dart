@@ -450,21 +450,29 @@ class TargetModel:
             self.validate_prompt(input_ids)
             return []
         state, logits = prefill_for_generation(self, input_ids, max_new_tokens)
-        generated: list[int] = []
-        next_token = int(torch.argmax(logits).item())
-        for _ in range(max_new_tokens):
-            generated.append(next_token)
-            if next_token in self.eos_token_ids:
-                break
-            if len(generated) == max_new_tokens:
-                break
-            step_logits = self.forward_block(state, [next_token])
-            next_token = int(torch.argmax(step_logits[-1]).item())
-        return generated
+        return _greedy_rollout(self, state, logits, max_new_tokens)
 
 
 _TARGET_PREFILL = TargetModel.prefill
 _TARGET_FORWARD = TargetModel._forward
+
+
+def _greedy_rollout(target, state, logits: Tensor, limit: int) -> list[int]:
+    """Continue from the first score row for a positive token budget."""
+    tokens = [int(logits.argmax().item())]
+    sizes = getattr(target, "greedy_chunk_sizes", ())
+    while len(tokens) < limit and tokens[-1] not in target.eos_token_ids:
+        pending = tokens[-1]
+        if sizes:
+            remaining = limit - len(tokens)
+            count = max((size for size in sizes if size <= remaining), default=1)
+            tokens.extend(target.forward_greedy(state, pending, count))
+        elif getattr(target, "capture_predictions", False):
+            tokens.extend(target.forward_predictions(state, [pending]))
+        else:
+            scores = target.forward_block(state, [pending])[-1]
+            tokens.append(int(scores.argmax().item()))
+    return tokens
 
 
 @torch.inference_mode()

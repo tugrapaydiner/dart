@@ -137,6 +137,71 @@ def test_repeat_extension_and_rejected_drafts_keep_reference_proposals(models, s
     assert torch.equal(drafter.gen.get_state(), generator.get_state())
 
 
+@pytest.mark.parametrize("sizes,budget,capacity,chunks,reads", [
+    ((), 5, 32, [], 4),
+    ((2, 4), 8, 32, [4, 2, 1], 1),
+    ((4,), 4, 32, [1, 1, 1], 3),
+    ((2, 4), 8, 7, [4], 0),
+])
+def test_prepared_ar_greedy_steps(models, sizes, budget, capacity, chunks, reads):
+    base, reference = models
+    prompt = [5, 6, 7]
+    width = min(budget, capacity - len(prompt) + 1)
+    expected, _ = reference_proposals(reference, prompt, width, False, None)
+    with closing(CudaGraphTarget(base, capacity=capacity, replay=False, capture_predictions=True,
+                                 greedy_chunk_sizes=sizes)) as target:
+        target.eos_token_ids = frozenset()
+        drafter = ARDrafter(target)
+        with patch.object(target, "forward_greedy", wraps=target.forward_greedy) as grouped, patch.object(
+            target, "forward_predictions", wraps=target.forward_predictions
+        ) as predictions, patch.object(target, "forward_block", wraps=target.forward_block) as scores:
+            assert drafter.propose(prompt, budget) == expected
+        assert [call.args[2] for call in grouped.call_args_list] == chunks
+        assert predictions.call_count == reads
+        scores.assert_not_called()
+        assert drafter._processed == prompt and drafter._state.seq_len == len(prompt)
+
+
+def test_prepared_ar_greedy_stops_inside_a_chunk_and_retries(models):
+    base, reference = models
+    prompt = [5, 6, 7]
+    expected, _ = reference_proposals(reference, prompt, 6, False, None)
+    with closing(CudaGraphTarget(base, capacity=32, replay=False, capture_predictions=True,
+                                 greedy_chunk_sizes=(4,))) as target:
+        target.eos_token_ids = frozenset({expected[2]})
+        assert expected[2] not in expected[:2]
+        drafter = ARDrafter(target)
+        forward = target.forward_greedy
+
+        def interrupt(*args):
+            forward(*args)
+            raise RuntimeError("interrupted after chunk")
+
+        with patch.object(target, "forward_greedy", interrupt), pytest.raises(RuntimeError, match="after chunk"):
+            drafter.propose(prompt, 6)
+        assert drafter._state is None and drafter._processed == []
+        with patch.object(target, "forward_greedy", wraps=forward) as grouped:
+            assert drafter.propose(prompt, 6) == expected[:3]
+        assert [call.args[2] for call in grouped.call_args_list] == [4]
+        assert drafter._state.seq_len == len(prompt)
+
+
+def test_prepared_ar_sampling_keeps_probability_rows(models):
+    base, reference = models
+    prompt = [5, 6, 7]
+    generator = torch.Generator().manual_seed(23)
+    expected, rows = reference_proposals(reference, prompt, 5, True, generator)
+    with closing(CudaGraphTarget(base, capacity=32, replay=False, capture_predictions=True,
+                                 greedy_chunk_sizes=(4,))) as target:
+        target.eos_token_ids = frozenset()
+        drafter = ARDrafter(target, sample_temperature=0.7, seed=23)
+        with patch.object(target, "forward_greedy", wraps=target.forward_greedy) as grouped:
+            actual, probabilities = drafter.propose_with_probs(prompt, 5)
+        grouped.assert_not_called()
+        assert actual == expected and torch.equal(drafter.gen.get_state(), generator.get_state())
+        torch.testing.assert_close(probabilities, torch.stack(rows), atol=2e-6, rtol=2e-5)
+
+
 @pytest.mark.parametrize('budget', [1, 4])
 def test_compressed_drafting_also_skips_the_unused_forward(models, budget):
     target, _ = models

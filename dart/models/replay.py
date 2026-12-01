@@ -13,7 +13,7 @@ from packaging.version import Version
 from transformers import LlamaForCausalLM
 from transformers.cache_utils import DynamicCache
 
-from dart.models.target import TargetModel, TargetState
+from dart.models.target import TargetModel, TargetState, _greedy_rollout
 
 _LAYER_SETTINGS = frozenset({"variance_epsilon", "normalized_shape", "scaling", "attention_scaling",
                              "attention_dropout", "head_dim", "num_key_value_groups", "rope_type"})
@@ -691,24 +691,7 @@ class CudaGraphTarget(TargetModel):
             return []
         state = TargetState(DynamicCache())
         logits = self._forward(state, ids, last_logits_only=True)[-1]
-        generated = []
-        token = int(logits.argmax().item())
-        if self._greedy_blocks:
-            generated.append(token)
-            while len(generated) < max_new_tokens and generated[-1] not in self.eos_token_ids:
-                remaining = max_new_tokens - len(generated)
-                count = max([1, *(n for n in self._greedy_blocks if n <= remaining)])
-                generated.extend(self.forward_greedy(state, generated[-1], count))
-            return generated
-        for _ in range(max_new_tokens):
-            generated.append(token)
-            if token in self.eos_token_ids or len(generated) == max_new_tokens:
-                break
-            if self.capture_predictions:
-                token = self.forward_predictions(state, [token])[0]
-            else:
-                token = int(self.forward_block(state, [token])[-1].argmax().item())
-        return generated
+        return _greedy_rollout(self, state, logits, max_new_tokens)
 
     def close(self):
         with self._lock:

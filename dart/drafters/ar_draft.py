@@ -35,6 +35,7 @@ from dart.models.target import (
     _TARGET_PREFILL,
     TargetModel,
     TargetState,
+    _greedy_rollout,
     _native_method,
 )
 from dart.runtime.types import VerifyResult
@@ -187,19 +188,19 @@ class ARDrafter:
         rng_state = self.gen.get_state() if sampling else None
         try:
             last_logits = self._sync(committed)
-            drafts: list[int] = []
             rows: list[Tensor] = []
-            for _ in range(max_tokens):
-                if sampling:
+            if sampling:
+                drafts: list[int] = []
+                for _ in range(max_tokens):
                     q = _softmax_with_temperature(last_logits, temperature)
                     tok = int(torch.multinomial(q, 1, generator=self.gen).item())
                     rows.append(q)
-                else:
-                    tok = int(torch.argmax(last_logits).item())
-                drafts.append(tok)
-                if tok in self.dm.eos_token_ids or len(drafts) == max_tokens:
-                    break
-                last_logits = self.dm.forward_block(self._state, [tok])[-1]
+                    drafts.append(tok)
+                    if tok in self.dm.eos_token_ids or len(drafts) == max_tokens:
+                        break
+                    last_logits = self.dm.forward_block(self._state, [tok])[-1]
+            else:
+                drafts = _greedy_rollout(self.dm, self._state, last_logits, max_tokens)
             self.dm.crop(self._state, len(committed))
             self._processed = list(committed)
             return drafts, torch.stack(rows) if sampling else None
