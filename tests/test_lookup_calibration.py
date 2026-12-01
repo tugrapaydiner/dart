@@ -284,3 +284,91 @@ def test_existing_calibration_file_is_preserved(inputs):
     with pytest.raises(SystemExit) as error:
         cli.main(args)
     assert error.value.code == 2 and out.read_text() == "existing" and not loaded
+
+
+def test_block_outcomes_measure_each_depth_from_one_prefix(monkeypatch):
+    from benchmarks import lookup_calibration as calib
+
+    target = build_tiny_target()
+    target.eos_token_ids = frozenset({12})
+    prompt = [1, 2]
+    starts = []
+    order = []
+    prefill = target.prefill
+    verify = calib.verify_tree_greedy
+
+    def start(tokens):
+        starts.append(list(tokens))
+        return prefill(tokens)
+
+    def next_id(module, args, kwargs, output):
+        ids = (kwargs["input_ids"][:, -output.logits.size(1):] + 1) % output.logits.size(-1)
+        output.logits.zero_().scatter_(-1, ids.unsqueeze(-1), 1)
+
+    def check(model, state, pending, tree, **kwargs):
+        assert state.seq_len == len(prompt) and pending == 3 and kwargs["compute_entropy"] is False
+        assert tree.parent == list(range(-1, len(tree) - 1))
+        result = verify(model, state, pending, tree, **kwargs)
+        hits = result.n_draft_accepted
+        assert result.committed == list(range(4, 5 + hits)) and result.finished == (hits == 8)
+        assert state.seq_len == len(prompt) + hits + 1
+        order.append((1 + len(tree), hits))
+        return result
+
+    ticks = iter(t for ms in (90, 3, 7) for _ in range(45) for t in (0, ms / 1000))
+    monkeypatch.setattr(calib, "perf_counter", lambda: next(ticks))
+    monkeypatch.setattr(target, "prefill", start)
+    monkeypatch.setattr(calib, "verify_tree_greedy", check)
+    with target.model.register_forward_hook(next_id, with_kwargs=True):
+        costs = calib.measure_block_outcomes(target, prompt, repeats=2)
+    cells = {(n, k) for n in range(1, 10) for k in range(n)}
+    assert starts == [prompt] and Counter(order) == {key: 3 for key in cells}
+    assert order[90:] == order[45:90][::-1]
+    assert {(n, k) for n, row in costs.items() for k in row} == cells
+    assert all(v == pytest.approx(5) for row in costs.values() for v in row.values())
+
+
+def test_block_outcomes_command_writes_one_table(inputs, monkeypatch):
+    args, out, loaded = inputs
+    monkeypatch.setattr(TargetModel, "_collect_eos_ids", lambda self: frozenset())
+    assert cli.main([*args, "--block-outcomes", "--repeats", "1"]) == 0
+    payload = json.loads(out.read_text())
+    assert len(loaded) == 1 and set(payload) == {"block_outcomes"}
+    for rows in range(1, 10):
+        curve = payload["block_outcomes"][str(rows)]
+        assert set(curve) == {str(k) for k in range(rows)} and min(curve.values()) > 0
+
+
+@pytest.mark.parametrize("extra", [["--block-accepts", "0"], ["--outcome", "accept-first"]])
+def test_block_outcomes_reject_conflicting_options_before_loading(inputs, extra, capsys):
+    args, out, loaded = inputs
+    with pytest.raises(SystemExit) as error:
+        cli.main([*args, "--block-outcomes", *extra])
+    assert error.value.code == 2 and not loaded and not out.exists()
+    assert "block-outcomes measures every block depth" in capsys.readouterr().err
+
+
+def test_block_outcomes_need_only_two_nonterminal_draft_ids():
+    from benchmarks import lookup_calibration as calib
+
+    target = build_tiny_target()
+    target.model.lm_head.weight.detach().zero_()
+    target.eos_token_ids = frozenset(range(2, target.model.config.vocab_size))
+    assert len(calib.measure_block_outcomes(target, [0], repeats=1)[9]) == 9
+
+
+def test_block_outcomes_check_the_last_accepted_row(inputs, monkeypatch, capsys):
+    from benchmarks import lookup_calibration as calib
+
+    args, out, _ = inputs
+    monkeypatch.setattr(TargetModel, "_collect_eos_ids", lambda self: frozenset())
+    verify = calib.verify_tree_greedy
+
+    def wrong(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        return replace(result, hidden_index=0) if result.n_draft_accepted == 7 else result
+
+    monkeypatch.setattr(calib, "verify_tree_greedy", wrong)
+    with pytest.raises(SystemExit) as error:
+        cli.main([*args, "--block-outcomes", "--repeats", "1"])
+    assert error.value.code == 2 and not out.exists() and "disagreed" in capsys.readouterr().err

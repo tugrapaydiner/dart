@@ -38,7 +38,9 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
         command.add_argument("--native-rms-norm", action="store_true", help="use PyTorch RMSNorm for float32 Llama layers")
     calibrate.add_argument("--prompt-file", required=True, help="local UTF-8 prompt with nine free context positions")
-    calibrate.add_argument("--out", required=True, help="new JSON file for --lookup-costs")
+    calibrate.add_argument("--out", required=True, help="new JSON file for measured verifier costs")
+    calibrate.add_argument("--block-outcomes", action="store_true",
+                           help="measure all 45 block timings by row count and accepted draft length")
     calibrate.add_argument("--repeats", type=int, default=3, help="measured passes after one warm-up, 1-100 (default: 3)")
     calibrate.add_argument("--seed", type=int, default=17, help="seed for draft IDs and shape order (default: 17)")
     calibrate.add_argument("--outcome", choices=("reject", "accept-first", "accept-last"), default="reject",

@@ -39,18 +39,7 @@ def _calibration_shapes(draft, block_rows, reference, block_accepts, outcome):
     return arms
 
 
-@torch.inference_mode()
-def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repeats: int = 3, seed: int = 17,
-                         outcome: str = "reject", block_accepts: int | None = None) -> dict[str, dict[int, float]]:
-    """Measure median verifier milliseconds at one prefix. The outcome sets the matching
-    sibling slot. Blocks match up to block_accepts tokens, defaulting to zero for reject
-    and one for either accepting outcome.
-    """
-    _validate_options(repeats, seed, block_accepts)
-    if outcome not in ("reject", "accept-first", "accept-last"):
-        raise ValueError("outcome must be reject, accept-first or accept-last")
-    if block_accepts is None:
-        block_accepts = int(outcome != "reject")
+def _prepare_prefix(target, prompt_ids, matches, minimum_tokens):
     config = target.model.config
     if getattr(target, "uses_replay_cache", False) or config._attn_implementation != "eager":
         raise ValueError("lookup calibration requires eager attention")
@@ -61,8 +50,8 @@ def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repe
     if any(type(token) is not int or not 0 <= token < config.vocab_size for token in prompt_ids):
         raise ValueError("prompt tokens must be integer IDs in the target vocabulary")
     eligible = [token for token in range(config.vocab_size) if token not in target.eos_token_ids]
-    if len(eligible) < 15:
-        raise ValueError("lookup calibration requires 15 distinct nonterminal draft tokens")
+    if len(eligible) < minimum_tokens:
+        raise ValueError(f"lookup calibration requires {minimum_tokens} distinct nonterminal draft tokens")
 
     prefix = len(prompt_ids)
     state, logits = target.prefill(list(prompt_ids))
@@ -72,22 +61,23 @@ def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repe
     correction = int(target.forward_block(state, [pending])[-1].argmax().item())
     reference = [correction]
     try:
-        for _ in range(max(block_accepts, int(outcome != "reject"))):
+        for _ in range(matches):
             if reference[-1] in target.eos_token_ids:
                 raise ValueError("accepted calibration needs a nonterminal token at each requested match")
             reference.append(int(target.forward_block(state, [reference[-1]])[-1].argmax().item()))
     finally:
         target.crop(state, prefix)
-    candidates = [token for token in eligible if token != correction]
-    if outcome == "reject" and len(candidates) < 15:
-        raise ValueError("lookup calibration needs 15 draft tokens distinct from the correction")
+    return state, pending, reference, eligible
 
-    rng = Random(seed)
-    draft = rng.sample(candidates, min(15, len(candidates)))  # Keep the same shape order across outcomes.
-    arms = _calibration_shapes(draft, max_block_rows, reference, block_accepts, outcome)
-    samples = {"block_costs": {}, "tree_costs": {}}
+
+def _measure(target, state, pending, arms, repeats, rng, *, paired=False):
+    prefix = state.seq_len
+    samples = {}
     for sweep in range(repeats + 1):
-        rng.shuffle(arms)
+        if paired and sweep and sweep % 2 == 0:
+            arms.reverse()  # Reverse the preceding timed pass.
+        else:
+            rng.shuffle(arms)
         for kind, tree, row, expected in arms:
             rows = 1 + len(tree)
             synchronize(target.device)
@@ -100,8 +90,54 @@ def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repe
                 raise ValueError(f"{kind} at {rows} rows disagreed with the single-token reference")
             target.crop(state, prefix)
             if sweep:  # The first pass warms every shape.
-                samples[kind].setdefault(rows, []).append(elapsed)
-    return lookup_cost_tables({k: {n: median(v) for n, v in sorted(curve.items())} for k, curve in samples.items()})
+                samples.setdefault((kind, rows, row), []).append(elapsed)
+    return {key: median(times) for key, times in sorted(samples.items())}
+
+
+@torch.inference_mode()
+def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repeats: int = 3, seed: int = 17,
+                         outcome: str = "reject", block_accepts: int | None = None) -> dict[str, dict[int, float]]:
+    """Measure median verifier milliseconds at one prefix. The outcome sets the matching
+    sibling slot. Blocks match up to block_accepts tokens, defaulting to zero for reject
+    and one for either accepting outcome.
+    """
+    _validate_options(repeats, seed, block_accepts)
+    if outcome not in ("reject", "accept-first", "accept-last"):
+        raise ValueError("outcome must be reject, accept-first or accept-last")
+    accepting = int(outcome != "reject")
+    if block_accepts is None:
+        block_accepts = accepting
+    state, pending, reference, eligible = _prepare_prefix(target, prompt_ids, max(block_accepts, accepting), 15)
+    candidates = [token for token in eligible if token != reference[0]]
+    if outcome == "reject" and len(candidates) < 15:
+        raise ValueError("lookup calibration needs 15 draft tokens distinct from the correction")
+    rng = Random(seed)
+    draft = rng.sample(candidates, min(15, len(candidates)))  # Keep the same shape order across outcomes.
+    arms = _calibration_shapes(draft, 9, reference, block_accepts, outcome)
+    costs = {"block_costs": {}, "tree_costs": {}}
+    for (kind, rows, _), ms in _measure(target, state, pending, arms, repeats, rng).items():
+        costs[kind][rows] = ms
+    return lookup_cost_tables(costs)
+
+
+@torch.inference_mode()
+def measure_block_outcomes(target: TargetModel, prompt_ids: Sequence[int], *, repeats: int = 3,
+                           seed: int = 17) -> dict[int, dict[int, float]]:
+    """Measure median verifier milliseconds by input rows (1–9) and accepted draft tokens (0–8)."""
+    _validate_options(repeats, seed, None)
+    state, pending, reference, eligible = _prepare_prefix(target, prompt_ids, 8, 2)
+    rng = Random(seed)
+    first, second = rng.sample(eligible, 2)
+    arms = []
+    for hits in range(9):
+        wrong = second if first == reference[hits] else first
+        path = reference[:hits] + [wrong] * (8 - hits)
+        for depth in range(hits, 9):
+            arms.append(("block_outcomes", DraftTree.chain(path[:depth]), hits, reference[:hits + 1]))
+    costs = {}
+    for (_, rows, hits), ms in _measure(target, state, pending, arms, repeats, rng, paired=True).items():
+        costs.setdefault(rows, {})[hits] = ms
+    return costs
 
 
 def run(args) -> int:
@@ -109,6 +145,9 @@ def run(args) -> int:
     from dart.runtime.factory import build_engine
 
     _validate_options(args.repeats, args.seed, args.block_accepts)
+    block_outcomes = getattr(args, "block_outcomes", False)
+    if block_outcomes and (args.outcome != "reject" or args.block_accepts is not None):
+        raise ValueError("--block-outcomes measures every block depth. Leave --outcome at reject and omit --block-accepts.")
     output = Path(args.out)
     if output.exists():
         raise FileExistsError(f"output already exists: {output}")
@@ -118,13 +157,19 @@ def run(args) -> int:
     with build_engine(config) as engine:
         prompt_ids = engine.target.tokenizer.encode(text, add_special_tokens=True, truncation=False)
         start = perf_counter()
-        costs = measure_lookup_costs(engine.target, prompt_ids, repeats=args.repeats, seed=args.seed,
-                                     outcome=args.outcome, block_accepts=args.block_accepts)
+        if block_outcomes:
+            surface = measure_block_outcomes(engine.target, prompt_ids, repeats=args.repeats, seed=args.seed)
+            costs = {"block_outcomes": surface}
+            description = "45 block outcomes"
+        else:
+            costs = measure_lookup_costs(engine.target, prompt_ids, repeats=args.repeats, seed=args.seed,
+                                         outcome=args.outcome, block_accepts=args.block_accepts)
+            label = args.outcome if args.block_accepts is None else f"{args.outcome}, block accepts up to {args.block_accepts}"
+            description = f"23 shapes ({label})"
         seconds = perf_counter() - start
     payload = json.dumps(costs, indent=2, allow_nan=False) + "\n"
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as stream:
         stream.write(payload)
-    label = args.outcome if args.block_accepts is None else f"{args.outcome}, block accepts up to {args.block_accepts}"
-    print(f"Measured 23 shapes ({label}) at {len(prompt_ids)} prompt tokens in {seconds:.2f}s. Wrote {output}")
+    print(f"Measured {description} at {len(prompt_ids)} prompt tokens in {seconds:.2f}s. Wrote {output}")
     return 0
