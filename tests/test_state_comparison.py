@@ -76,9 +76,8 @@ def test_comparison_matches_separate_checks_with_fewer_native_calls(models, monk
     assert together == separate and all(result.passed for result in together.values())
     assert list(together) == list(candidates)
     assert len(generation) == 1 and old_generation == generation * 2
-    assert len(forwards) == len(old_forwards) - 2
-    assert forwards[:2] == old_forwards[:2]  # Same full-prefix reference inputs.
-    assert len(forwards) == 2 + (2 * (len(case.drafts) + 1) if inspect else 0)
+    assert forwards * 2 == old_forwards
+    assert len(forwards) == 2 + (len(case.drafts) + 1 if inspect else 0)
     assert reference.generation_config is config
     json.dumps({name: asdict(result) for name, result in together.items()})
 
@@ -195,7 +194,8 @@ def test_reference_errors_abort_instead_of_becoming_candidate_failures(models, m
         compare_verifier_states({"a": target, "b": target}, reference, case, inspect_tree=True)
 
 
-def test_reused_target_has_fresh_states_and_reference_work_per_call(models, monkeypatch):
+@pytest.mark.parametrize("inspect", [False, True])
+def test_reused_target_has_fresh_states_and_reference_work_per_call(models, monkeypatch, inspect):
     target, reference = models
     first = make_case(reference)
     second = replace(first, name="changed", prefix=(11, 13))
@@ -209,11 +209,12 @@ def test_reused_target_has_fresh_states_and_reference_work_per_call(models, monk
         return output
 
     monkeypatch.setattr(state_checks, "_reference_forward", observe)
-    one = compare_verifier_states({"a": target, "b": target}, reference, first)
-    two = compare_verifier_states({"a": target, "b": target}, reference, second)
+    one = compare_verifier_states({"a": target, "b": target}, reference, first, inspect_tree=inspect)
+    first_count = len(tokens)
+    two = compare_verifier_states({"a": target, "b": target}, reference, second, inspect_tree=inspect)
     assert one["a"] == one["b"] and two["a"] == two["b"]
     assert one["a"].passed and two["a"].passed
-    assert len(tokens) == 4 and tokens[0] != tokens[2]
+    assert len(tokens) == 2 * first_count and tokens[0] != tokens[first_count]
     assert all(item() is None for item in retained)
 
 
@@ -243,3 +244,113 @@ def test_cancellation_propagates(models, monkeypatch):
     monkeypatch.setattr(target, "prefill", cancel)
     with pytest.raises(KeyboardInterrupt):
         compare_verifier_states({"a": target}, reference, case)
+
+
+@pytest.mark.parametrize("first_fails", [False, True])
+def test_shared_tree_row_references_are_lazy_per_call(models, monkeypatch, first_fails):
+    first, reference = models
+    good = copy.deepcopy(first)
+    case = make_case(reference, "branch")
+    reference_forward = state_checks._reference_forward
+    native_inputs = []
+
+    def record(model, tokens, **kwargs):
+        native_inputs.append(tuple(tokens))
+        return reference_forward(model, tokens, **kwargs)
+
+    def fail(*args):
+        raise RuntimeError("prefill failed")
+
+    monkeypatch.setattr(state_checks, "_reference_forward", record)
+    if first_fails:
+        monkeypatch.setattr(first, "prefill", fail)
+        failed = compare_verifier_states({"a": first, "b": first}, reference, case, inspect_tree=True)
+        assert all(not report.passed for report in failed.values())
+        assert len(native_inputs) == 2
+        native_inputs.clear()
+    candidates = {"first": first, "next": good, "again": good}
+    result = compare_verifier_states(candidates, reference, case, inspect_tree=True)
+    assert result["first"].passed == (not first_fails)
+    assert result["next"] == result["again"] and result["next"].passed
+    assert len(native_inputs) == 3 + len(case.drafts)
+    inputs = list(native_inputs)
+    native_inputs.clear()
+    assert compare_verifier_states(candidates, reference, case, inspect_tree=True) == result
+    assert native_inputs == inputs
+
+
+def test_shared_tree_row_checks_both_copies_of_a_branch(models, monkeypatch):
+    first, reference = models
+    good = copy.deepcopy(first)
+    case = make_case(reference, "branch")
+    case = replace(case, drafts=(*case.drafts, case.drafts[0]), parents=(*case.parents, -1))
+    forward, tree = state_checks._reference_forward, first.forward_tree
+    native_inputs = []
+
+    def record(model, tokens):
+        native_inputs.append(tuple(tokens))
+        return forward(model, tokens)
+
+    def wrong_copy(state, pending, tokens, parents):
+        logits = tree(state, pending, tokens, parents)
+        if len(tokens) == len(case.drafts):
+            logits = logits.clone()
+            logits[-1, logits[-1].argmin()] -= 1
+        return logits
+
+    monkeypatch.setattr(state_checks, "_reference_forward", record)
+    monkeypatch.setattr(first, "forward_tree", wrong_copy)
+    result = compare_verifier_states({"first": first, "good": good}, reference, case, inspect_tree=True)
+    assert result["good"].passed
+    assert [(e.kind, e.index) for e in result["first"].failures] == [("tree_logits", len(case.drafts))]
+    assert all(report.tree_rows_checked == len(case.drafts) + 1 for report in result.values())
+    assert len(native_inputs[2:]) == len(set(native_inputs[2:])) == len(case.drafts)
+
+
+def test_shared_tree_row_reference_owns_compact_values(models, monkeypatch):
+    first, reference = models
+    later = copy.deepcopy(first)
+    case = make_case(reference, "branch")
+    expected = check_verifier_state(first, reference, case, inspect_tree=True)
+    assert expected.passed
+    forward, inspect, compare = state_checks._reference_forward, state_checks._inspect_tree_rows, state_checks._finite_matches
+    scratch = {}
+    calls, stored = [], []
+    checking_later = False
+
+    def reuse_output(key, tensor):
+        shape = list(tensor.shape)
+        shape[-2] = len(case.prefix) + len(case.drafts) + 1
+        if key not in scratch:
+            scratch[key] = tensor.new_empty(shape)
+        return scratch[key][..., -tensor.size(-2):, :].copy_(tensor)
+
+    def reuse(model, tokens, **kwargs):
+        outcome = forward(model, tokens, **kwargs)
+        calls.append(tuple(tokens))
+        if len(calls) > 2:
+            outcome.logits = reuse_output("scores", outcome.logits)
+            for j, layer in enumerate(outcome.past_key_values.layers):
+                layer.keys = reuse_output((j, "k"), layer.keys)
+                layer.values = reuse_output((j, "v"), layer.values)
+        return outcome
+
+    def inspect_candidate(target, *args, **kwargs):
+        nonlocal checking_later
+        checking_later = target is later
+        try:
+            return inspect(target, *args, **kwargs)
+        finally:
+            checking_later = False
+
+    def check_storage(actual, wanted, **kwargs):
+        if checking_later:
+            stored.append((wanted.untyped_storage().nbytes(), wanted.numel() * wanted.element_size()))
+        return compare(actual, wanted, **kwargs)
+
+    monkeypatch.setattr(state_checks, "_reference_forward", reuse)
+    monkeypatch.setattr(state_checks, "_inspect_tree_rows", inspect_candidate)
+    monkeypatch.setattr(state_checks, "_finite_matches", check_storage)
+    result = compare_verifier_states({"a": first, "b": later}, reference, case, inspect_tree=True)
+    assert result == {"a": expected, "b": expected}
+    assert stored and all(size == used for size, used in stored)

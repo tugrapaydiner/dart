@@ -187,7 +187,21 @@ def _score_failure(actual, expected, kind, *, atol, rtol, row=None):
     return CheckFailure(kind, index if row is None else row, f"vocabulary index {token} has {got}, expected {wanted}")
 
 
-def _inspect_tree_rows(target, reference_model, case, *, atol, rtol):
+def _tree_reference_row(model, prefix, path, shared):
+    if shared is not None and path in shared:
+        return shared[path]
+    reference = _reference_forward(model, (*prefix, *path))
+    scores = reference.logits[0, -1].float()
+    pairs = _cache_pairs(reference.past_key_values)
+    if shared is not None:
+        keep = slice(None) if len(path) == 1 else slice(-1, None)  # Only the root checks the prefix.
+        scores = scores.clone()
+        pairs = [(k[..., keep, :].clone(), v[..., keep, :].clone()) for k, v in pairs]
+        shared[path] = scores, pairs
+    return scores, pairs
+
+
+def _inspect_tree_rows(target, reference_model, case, *, atol, rtol, shared=None):
     paths = [(case.pending,)]
     for token, parent in zip(case.drafts, case.parents):
         paths.append((*paths[parent + 1], token))
@@ -208,9 +222,7 @@ def _inspect_tree_rows(target, reference_model, case, *, atol, rtol):
         return [CheckFailure("exception", detail=f"{type(error).__name__}: {error}")], 0
 
     for row, path in enumerate(paths):
-        reference = _reference_forward(reference_model, (*case.prefix, *path))
-        expected_pairs = _cache_pairs(reference.past_key_values)
-        wanted = reference.logits[0, -1].float()
+        wanted, expected_pairs = _tree_reference_row(reference_model, case.prefix, path, shared)
         try:
             actual = logits[row].to(wanted.device)
             if actual.argmax().item() != wanted.argmax().item():
@@ -347,9 +359,9 @@ def compare_verifier_states(
 
     Candidates run in mapping order with separate request states and matching weights and EOS settings.
     They must keep the reference unmodified and use independent parameter and buffer storage.
-    All candidates are validated before inference. Native generation and the two
-    full-prefix cache forwards run once per call; nothing is cached across calls.
-    Optional packed-row inspections still run independently for each candidate.
+    All candidates are validated before inference. Native generation, the two
+    full-prefix cache forwards and each inspected branch reference are shared within the call.
+    Each candidate still runs and checks its own packed forward, including rejected branches.
     Reference errors abort; candidate exceptions remain individual failures.
     """
     if not isinstance(candidates, Mapping):
@@ -367,20 +379,21 @@ def compare_verifier_states(
     reference_cache, hidden = _round_cache(reference_model, cached_tokens, bool(recording))
     reference_next = _reference_forward(reference_model, (*cached_tokens, expected[-1]))
     results = {}
+    tree_rows = {} if inspect_tree and len(candidates) > 1 else None
     for name, target in candidates.items():
         _round_parameters(target, reference_model, case, verifier)  # Recheck before each candidate runs.
         results[name] = _check_round_state(target, reference_model, case, verifier, expected, accepted,
                                            reference_cache, hidden if name in recording else None,
-                                           reference_next, atol, rtol, inspect_tree)
+                                           reference_next, atol, rtol, inspect_tree, tree_rows)
     return results
 
 
 def _check_round_state(target, reference_model, case, verifier, expected, accepted,
-                       reference_cache, hidden, reference_next, atol, rtol, inspect_tree):
+                       reference_cache, hidden, reference_next, atol, rtol, inspect_tree, tree_rows=None):
     cached_tokens = (*case.prefix, case.pending, *expected[:-1])
     failures, checked = [], 0
     if inspect_tree:
-        failures, checked = _inspect_tree_rows(target, reference_model, case, atol=atol, rtol=rtol)
+        failures, checked = _inspect_tree_rows(target, reference_model, case, atol=atol, rtol=rtol, shared=tree_rows)
     actual, length = None, None
     try:
         state, _ = target.prefill(list(case.prefix))
