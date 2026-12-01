@@ -11,6 +11,7 @@ from dart.verification.differential import CheckFailure, InvalidCheckCase, _toke
 from dart.verification.state_checks import (
     _cache_pairs,
     _check_reference_storage,
+    _finite_matches,
     _reference_forward,
     _score_failure,
     _validate_tolerances,
@@ -120,8 +121,7 @@ def _equal(actual, expected, *, atol, rtol):
         return False, False
     actual = actual.to(expected.device)
     bitwise = _same_bits(actual, expected)
-    close = (bool(torch.isfinite(actual).all()) and bool(torch.isfinite(expected).all())
-             and torch.allclose(actual, expected, atol=atol, rtol=rtol))
+    close = bool(_finite_matches(actual, expected, atol=atol, rtol=rtol).all())
     return close, bitwise
 
 

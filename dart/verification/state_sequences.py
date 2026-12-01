@@ -14,6 +14,7 @@ from dart.verification.state_checks import (
     _cache_failures,
     _cache_pairs,
     _check_reference_storage,
+    _finite_matches,
     _hidden_failures,
     _reference_forward,
     _result_failures,
@@ -202,7 +203,7 @@ def check_state_sequence(target, reference_model, operations: Sequence[StateOper
                             else:
                                 if logits.argmax(-1).tolist() != wanted.argmax(-1).tolist():
                                     record("tokens", "next-token IDs differ")
-                                if not torch.allclose(logits.to(wanted.device), wanted, atol=atol, rtol=rtol):
+                                if not _finite_matches(logits.to(wanted.device), wanted, atol=atol, rtol=rtol).all():
                                     record("logits", "output differs beyond tolerance")
                         if expected is not None:
                             round_failures = _result_failures(result, expected, accepted, len(operation.tokens) - 1,

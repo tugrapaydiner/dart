@@ -97,8 +97,8 @@ def _hidden_failures(target, result, expected, *, atol, rtol):
     if type(index) is not int or not 0 <= index < len(block):
         return [CheckFailure("hidden_index", detail="index outside the recorded hidden rows")]
     row = block[index].to(expected.device)
-    if (row.shape != expected.shape or row.dtype != expected.dtype or not torch.isfinite(row).all()
-            or not torch.allclose(row, expected, atol=atol, rtol=rtol)):
+    if (row.shape != expected.shape or row.dtype != expected.dtype
+            or not _finite_matches(row, expected, atol=atol, rtol=rtol).all()):
         return [CheckFailure("hidden_state", index, "selected row differs from the retained prefix")]
     return []
 
@@ -157,7 +157,7 @@ def _cache_failures(state, expected, length, *, atol, rtol):
         for label, got, want in zip(("keys", "values"), actual, wanted):
             if got.shape != want.shape or got.dtype != want.dtype:
                 failures.append(CheckFailure("cache_values", index, f"{label} shape or dtype differs"))
-            elif not torch.allclose(got.to(want.device), want, atol=atol, rtol=rtol):
+            elif not _finite_matches(got.to(want.device), want, atol=atol, rtol=rtol).all():
                 failures.append(CheckFailure("cache_values", index, f"{label} differ"))
     return failures
 
@@ -168,11 +168,16 @@ def _validate_tolerances(atol, rtol):
             raise ValueError("tolerances must be finite and nonnegative")
 
 
+def _finite_matches(actual, expected, *, atol, rtol):
+    valid = torch.isclose(actual, expected, atol=atol, rtol=rtol)
+    valid &= torch.isfinite(actual) & torch.isfinite(expected)
+    return valid
+
+
 def _score_failure(actual, expected, kind, *, atol, rtol, row=None):
     if actual.dtype != expected.dtype:
         return CheckFailure(kind, row, "logit dtypes differ")
-    valid = torch.isclose(actual, expected, atol=atol, rtol=rtol)
-    valid &= torch.isfinite(actual) & torch.isfinite(expected)
+    valid = _finite_matches(actual, expected, atol=atol, rtol=rtol)
     if valid.all():
         return None
     offset = int(valid.reshape(-1).byte().argmin().item())  # First failing score in row order.
@@ -227,7 +232,7 @@ def _inspect_tree_rows(target, reference_model, case, *, atol, rtol):
                         got, want = got[..., position:position + 1, :], want[..., -1:, :]
                     if got.shape != want.shape or got.dtype != want.dtype:
                         failures.append(CheckFailure("tree_cache_values", row, f"layer {layer} {name} shape or dtype differs"))
-                    elif not torch.allclose(got.to(want.device), want, atol=atol, rtol=rtol):
+                    elif not _finite_matches(got.to(want.device), want, atol=atol, rtol=rtol).all():
                         failures.append(CheckFailure("tree_cache_values", row, f"layer {layer} {name} differ"))
             checked += 1
         except Exception as error:
@@ -392,7 +397,8 @@ def _check_round_state(target, reference_model, case, verifier, expected, accept
             wanted = reference_next.logits[0, -1].float()
             if logits.argmax().item() != wanted.argmax().item():
                 failures.append(CheckFailure("followup_token", detail="next token differs after cache reuse"))
-            if logits.shape != wanted.shape or not torch.allclose(logits.to(wanted.device), wanted, atol=atol, rtol=rtol):
+            if (logits.shape != wanted.shape
+                    or not _finite_matches(logits.to(wanted.device), wanted, atol=atol, rtol=rtol).all()):
                 failures.append(CheckFailure("followup_logits", detail="next-step logits differ beyond tolerance"))
             failures.extend(_cache_failures(state, reference_next.past_key_values, len(cached_tokens) + 1,
                                             atol=atol, rtol=rtol))

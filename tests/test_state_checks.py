@@ -361,3 +361,62 @@ def test_shared_nonfinite_tree_scores_are_rejected(models, value):
     failures = [f for f in report.failures if f.kind == "tree_logits"]
     assert [f.index for f in failures] == list(range(1 + len(case.drafts)))
     assert all("vocabulary index 5" in f.detail for f in failures)
+
+
+@pytest.mark.parametrize("value", [float("inf"), -float("inf")])
+def test_nonfinite_state_logits_in_round_and_sequence(models, value):
+    target, reference = models
+    case = sample(models)
+
+    def damage(module, args, output):
+        scores = output.clone()
+        scores[..., 5] = value
+        return scores
+
+    operations = [state_sequences.StateOperation("a", "prefill", (5, 6, 7)),
+                  state_sequences.StateOperation("a", "forward", (11, 13))]
+    with target.model.lm_head.register_forward_hook(damage), reference.lm_head.register_forward_hook(damage):
+        result = check_verifier_state(target, reference, case, verifier="block")
+        sequence = state_sequences.check_state_sequence(target, reference, operations)
+    assert result.actual == result.expected
+    assert any(f.kind == "followup_logits" for f in result.failures)
+    assert all(any(f.request == "a" and f.failure.kind == "logits" for f in step.failures)
+               for step in sequence.steps)
+
+
+@pytest.mark.parametrize("name,value", [("keys", float("inf")), ("values", -float("inf"))])
+def test_nonfinite_state_kept_cache(models, name, value):
+    target, reference = models
+
+    def damage(module, args, output):
+        getattr(output.past_key_values.layers[0], name)[0, 0, -1, 0] = value
+
+    with target.model.register_forward_hook(damage), reference.register_forward_hook(damage):
+        report = state_sequences.check_state_sequence(
+            target, reference, [state_sequences.StateOperation("a", "prefill", (5, 6, 7))]
+        )
+    failure, = report.steps[0].failures
+    assert failure.request == "a" and failure.failure.kind == "cache_values"
+    assert failure.failure.index == 0 and name in failure.failure.detail
+
+
+@pytest.mark.parametrize("name,value", [("keys", -float("inf")), ("values", float("inf"))])
+def test_nonfinite_state_rejected_sibling_cache(models, name, value):
+    target, reference = models
+    case = sample(models)
+    wrong = next(t for t in range(reference.config.vocab_size) if t not in (*case.prefix, case.pending, *case.drafts))
+    case = replace(case, drafts=(wrong, case.drafts[0]), parents=(-1, -1))
+
+    def damage(module, args, kwargs, output):
+        tokens = kwargs["input_ids"][0]
+        cache = output.past_key_values
+        start = cache.get_seq_length() - len(tokens)
+        for row in (tokens == wrong).nonzero().flatten().tolist():
+            getattr(cache.layers[0], name)[0, 0, start + row, 0] = value
+
+    with (target.model.register_forward_hook(damage, with_kwargs=True),
+          reference.register_forward_hook(damage, with_kwargs=True)):
+        report = check_verifier_state(target, reference, case, inspect_tree=True)
+    assert report.actual == report.expected and report.tree_rows_checked == 3
+    failure, = report.failures
+    assert failure.kind == "tree_cache_values" and failure.index == 1 and name in failure.detail
