@@ -19,7 +19,7 @@ import yaml
 
 from dart.diffusion.reconciliation import ReconcilePolicy
 from dart.drafters.adaptive_lookup import AdaptiveLookupDrafter
-from dart.drafters.ar_draft import ARDrafter
+from dart.drafters.ar_draft import ARDrafter, _validate_lookup_tokens
 from dart.drafters.base import NullDrafter
 from dart.drafters.compressed_kv import CompressedKVDrafter
 from dart.drafters.diffusion_small import (
@@ -187,8 +187,9 @@ def build_lane(name: str, spec: dict, target: TargetModel):
     if name == "ar_draft":
         if isinstance(spec.get("cache_capacity"), list):
             raise ValueError("draft lanes need a single cache capacity")
+        lookup_tokens = _validate_lookup_tokens(spec.get("lookup_tokens", 0))
         draft_target = build_target(spec)
-        return ARDrafter(draft_target, owns_model=True)
+        return ARDrafter(draft_target, owns_model=True, lookup_tokens=lookup_tokens)
     if name == "mtp":
         heads = MTPHeads(
             hidden_size=target.model.config.hidden_size,

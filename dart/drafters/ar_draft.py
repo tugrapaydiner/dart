@@ -30,16 +30,25 @@ from torch import Tensor
 from torch.nn.modules import module as nn_module
 from transformers.cache_utils import DynamicCache, DynamicLayer
 
+from dart.drafters.ngram import NGramDrafter
 from dart.models.target import (
     _TARGET_FORWARD,
     _TARGET_PREFILL,
     TargetModel,
     TargetState,
     _greedy_rollout,
+    _greedy_step,
     _native_method,
 )
 from dart.runtime.types import VerifyResult
+from dart.verification.block_verify import verify_block_greedy
 from dart.verification.sampling import _softmax_with_temperature
+
+
+def _validate_lookup_tokens(width: int) -> int:
+    if type(width) is not int or width < 0 or width == 1:
+        raise ValueError("lookup_tokens must be zero or an integer >= 2")
+    return width
 
 
 class ARDrafter:
@@ -52,9 +61,13 @@ class ARDrafter:
         seed: int = 0,
         *,
         owns_model: bool = False,
+        lookup_tokens: int = 0,
     ) -> None:
+        """Set lookup_tokens to at least two to check copied spans during greedy drafting."""
         if type(owns_model) is not bool:
             raise ValueError("owns_model must be a boolean")
+        self.lookup_tokens = _validate_lookup_tokens(lookup_tokens)
+        self._lookup = NGramDrafter(min_ngram=2) if lookup_tokens else None
         self.dm = draft_model
         self._owns_model = owns_model
         self._model_closed = False
@@ -177,6 +190,24 @@ class ARDrafter:
     ) -> tuple[list[int], Optional[Tensor]]:
         return self._rollout(committed, max_tokens, sampling=True)
 
+    def _lookup_rollout(self, committed: list[int], logits: Tensor, limit: int) -> list[int]:
+        history = committed + [int(logits.argmax().item())]
+        end = len(committed) + limit
+        width = self.lookup_tokens
+        block = getattr(self.dm, "max_block_tokens", None)
+        if block is not None:
+            width = min(width, block - 1)  # The pending token uses one row.
+        while len(history) < end and history[-1] not in self.dm.eos_token_ids:
+            remaining = end - len(history)
+            take = min(width, remaining - 1)  # Leave room for the correction or bonus.
+            span = self._lookup.propose(history, take) if take >= 2 else []
+            if len(span) >= 2:
+                result = verify_block_greedy(self.dm, self._state, history[-1], span, compute_entropy=False)
+                history.extend(result.committed)
+            else:
+                history.extend(_greedy_step(self.dm, self._state, history[-1], remaining))
+        return history[len(committed):]
+
     @torch.inference_mode()
     def _rollout(
         self, committed: list[int], max_tokens: int, *, sampling: bool
@@ -199,6 +230,8 @@ class ARDrafter:
                     if tok in self.dm.eos_token_ids or len(drafts) == max_tokens:
                         break
                     last_logits = self.dm.forward_block(self._state, [tok])[-1]
+            elif self._lookup is not None and max_tokens >= 4:
+                drafts = self._lookup_rollout(committed, last_logits, max_tokens)
             else:
                 drafts = _greedy_rollout(self.dm, self._state, last_logits, max_tokens)
             self.dm.crop(self._state, len(committed))

@@ -457,21 +457,22 @@ _TARGET_PREFILL = TargetModel.prefill
 _TARGET_FORWARD = TargetModel._forward
 
 
+def _greedy_step(target, state, pending: int, remaining: int) -> list[int]:
+    sizes = getattr(target, "greedy_chunk_sizes", ())
+    if sizes:
+        count = max((size for size in sizes if size <= remaining), default=1)
+        return target.forward_greedy(state, pending, count)
+    if getattr(target, "capture_predictions", False):
+        return target.forward_predictions(state, [pending])
+    scores = target.forward_block(state, [pending])[-1]
+    return [int(scores.argmax().item())]
+
+
 def _greedy_rollout(target, state, logits: Tensor, limit: int) -> list[int]:
     """Continue from the first score row for a positive token budget."""
     tokens = [int(logits.argmax().item())]
-    sizes = getattr(target, "greedy_chunk_sizes", ())
     while len(tokens) < limit and tokens[-1] not in target.eos_token_ids:
-        pending = tokens[-1]
-        if sizes:
-            remaining = limit - len(tokens)
-            count = max((size for size in sizes if size <= remaining), default=1)
-            tokens.extend(target.forward_greedy(state, pending, count))
-        elif getattr(target, "capture_predictions", False):
-            tokens.extend(target.forward_predictions(state, [pending]))
-        else:
-            scores = target.forward_block(state, [pending])[-1]
-            tokens.append(int(scores.argmax().item()))
+        tokens.extend(_greedy_step(target, state, tokens[-1], limit - len(tokens)))
     return tokens
 
 

@@ -11,8 +11,10 @@ from dart.drafters.block_sparse_kv import BlockSparseKVDrafter
 from dart.drafters.compressed_kv import CompressedKVDrafter
 from dart.kv.cache import QuantSpec
 from dart.models.replay import CudaGraphTarget
+from dart.runtime import factory
 from dart.runtime.engine import DartEngine
 from dart.runtime.types import DecodeConfig
+from dart.verification.block_verify import verify_block_greedy
 from dart.verification.differential import GenerationCase, hf_decoder
 from dart.verification.synthetic import _synthetic_models
 
@@ -200,6 +202,105 @@ def test_prepared_ar_sampling_keeps_probability_rows(models):
         grouped.assert_not_called()
         assert actual == expected and torch.equal(drafter.gen.get_state(), generator.get_state())
         torch.testing.assert_close(probabilities, torch.stack(rows), atol=2e-6, rtol=2e-5)
+
+
+@pytest.fixture
+def counting_tokens(models):
+    target, reference = models
+    with torch.no_grad():
+        for model in (target.model, reference):
+            for layer in model.model.layers:
+                layer.self_attn.o_proj.weight.zero_()
+                layer.mlp.down_proj.weight.zero_()
+            model.model.embed_tokens.weight.zero_()
+            model.lm_head.weight.zero_()
+            for token in range(3, 13):
+                model.model.embed_tokens.weight[token, token] = 1
+                model.lm_head.weight[token + 1, token] = 1
+    return target, reference
+
+
+@pytest.mark.parametrize("tail,kept", [([7, 8, 9, 10], 4), ([7, 8, 4, 3], 2), ([4, 8, 9, 10], 0)])
+def test_ar_lookup_checks_a_copy_before_continuing(counting_tokens, tail, kept):
+    target, reference = counting_tokens
+    prompt = [5, 6, *tail, 3, 5]
+    expected, _ = reference_proposals(reference, prompt, 6, False, None)
+    lane = ARDrafter(target, lookup_tokens=4)
+    with patch.object(target, "forward_block", wraps=target.forward_block) as blocks, patch.object(
+        target, "crop", wraps=target.crop
+    ) as crops:
+        assert lane.propose(prompt, 6) == expected
+    assert blocks.call_args_list[0].args[1] == [6, *tail]
+    assert crops.call_args_list[0].args[1] == len(prompt) + kept + 1
+    assert lane._state.seq_len == len(prompt) and lane._processed == prompt
+    for context in (prompt, prompt + [6, 7], [4, 5]):
+        expected, _ = reference_proposals(reference, context, 6, False, None)
+        assert lane.propose(context, 6) == expected
+
+
+@pytest.mark.parametrize("budget,block,eos,widths", [
+    (0, 3, None, []), (1, 3, None, []), (8, 1, None, []),
+    (8, 3, None, [2]), (6, 5, 8, [4]), (6, 5, 6, []),
+])
+def test_ar_lookup_respects_prepared_limits_and_eos(counting_tokens, budget, block, eos, widths):
+    base, reference = counting_tokens
+    prompt = [5, 6, 7, 8, 9, 10, 3, 5]
+    capacity = len(prompt) + 5
+    expected, _ = reference_proposals(reference, prompt, min(budget, 6), False, None)
+    if eos in expected:
+        expected = expected[:expected.index(eos) + 1]
+    with closing(CudaGraphTarget(base, capacity=capacity, max_block_tokens=block, replay=False,
+                                 capture_predictions=True)) as target:
+        target.eos_token_ids = frozenset({eos}) if eos is not None else frozenset()
+        lane = ARDrafter(target, lookup_tokens=6)
+        with patch("dart.drafters.ar_draft.verify_block_greedy", wraps=verify_block_greedy) as check:
+            assert lane.propose(prompt, budget) == expected
+        assert [len(call.args[3]) for call in check.call_args_list] == widths
+        assert lane._state.seq_len == len(prompt) if budget else lane._state is None
+
+
+def test_ar_lookup_failure_discards_partial_draft(counting_tokens):
+    target, reference = counting_tokens
+    lane = ARDrafter(target, lookup_tokens=4)
+    prompt = [5, 6, 7, 8, 9, 10, 3, 5]
+    original = target.forward_block
+
+    def interrupt(state, tokens):
+        original(state, tokens)
+        assert len(tokens) > 1
+        raise RuntimeError("interrupted copy")
+
+    with patch.object(target, "forward_block", interrupt), pytest.raises(RuntimeError, match="interrupted copy"):
+        lane.propose(prompt, 6)
+    assert lane._state is None and lane._processed == []
+    expected, _ = reference_proposals(reference, prompt, 6, False, None)
+    assert lane.propose(prompt, 6) == expected
+
+
+def test_ar_lookup_config_and_sampling(counting_tokens, monkeypatch):
+    target, _ = counting_tokens
+    monkeypatch.setattr(factory, "build_target", lambda spec: target)
+    lane = factory.build_lane("ar_draft", {"lookup_tokens": 4}, target)
+    plain = ARDrafter(target)
+    prompt = [5, 6, 7, 8, 9, 10, 3, 5]
+    with count_forwards(target) as calls:
+        assert lane.propose(prompt, 6) == [6, 7, 8, 9, 10, 11]
+    assert calls == [len(prompt), 5]
+    lane.reset()
+    with patch("dart.drafters.ar_draft.verify_block_greedy", side_effect=AssertionError):
+        actual, rows = lane.propose_with_probs(prompt, 6)
+        expected, probabilities = plain.propose_with_probs(prompt, 6)
+    assert actual == expected and torch.equal(rows, probabilities)
+    assert torch.equal(lane.gen.get_state(), plain.gen.get_state())
+
+
+@pytest.mark.parametrize("width", [True, -3, 1, 2.5])
+def test_ar_lookup_rejects_invalid_width_before_loading(models, width):
+    target, _ = models
+    with pytest.raises(ValueError, match="lookup_tokens"):
+        ARDrafter(target, lookup_tokens=width)
+    with patch.object(factory, "build_target", side_effect=AssertionError), pytest.raises(ValueError, match="lookup_tokens"):
+        factory.build_lane("ar_draft", {"lookup_tokens": width}, target)
 
 
 @pytest.mark.parametrize('budget', [1, 4])
