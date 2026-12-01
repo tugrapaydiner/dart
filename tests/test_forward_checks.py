@@ -279,6 +279,108 @@ def test_reference_errors_abort_before_candidate(monkeypatch, fault):
         check_forward_paths(target, reference, (5, 6, 7), (11, 13))
 
 
+@pytest.mark.parametrize("prompt_len", [1, 3, 5])
+def test_tokenwise_reference_starts_at_original_prompt(monkeypatch, prompt_len):
+    target, reference = models()
+    prefix, block = [5, 6, 7, 8, 9], [11, 13, 17]
+    seq = prefix + block
+    forward = reference.forward
+    calls = []
+    last_cache = None
+
+    def observe(*args, **kwargs):
+        nonlocal last_cache
+        ids, mask = kwargs["input_ids"], kwargs["attention_mask"]
+        cache = kwargs.get("past_key_values")
+        start = cache.get_seq_length() if cache is not None else 0
+        assert mask.tolist() == [[1] * (start + ids.shape[1])]
+        if cache is not None:
+            assert cache is last_cache
+        calls.append(ids[0].tolist())
+        out = forward(*args, **kwargs)
+        last_cache = copy.deepcopy(out.past_key_values)
+        out.past_key_values = last_cache
+        return out
+
+    monkeypatch.setattr(reference, "forward", observe)
+    result = check_forward_paths(target, reference, prefix, block, reference_prefill_length=prompt_len)
+    assert calls == [seq, seq[:prompt_len], *([token] for token in seq[prompt_len:])]
+    assert result.passed and result.reference_prefill_length == prompt_len
+
+
+@pytest.mark.parametrize("length,kind,row", [(5, "prefill_logits", None), (7, "logits", 1)])
+def test_tokenwise_reference_finds_cached_only_score(monkeypatch, length, kind, row):
+    target, reference = models()
+    prefix, block = [5, 6, 7, 8, 9], [11, 13, 17]
+    forward = reference.forward
+
+    def damaged(*args, **kwargs):
+        out = forward(*args, **kwargs)
+        if kwargs["input_ids"].shape[1] == 1 and out.past_key_values.get_seq_length() == length:
+            out.logits[0, -1, 42] += 0.5
+        return out
+
+    monkeypatch.setattr(reference, "forward", damaged)
+    assert check_forward_paths(target, reference, prefix, block).passed
+    result = check_forward_paths(target, reference, prefix, block, reference_prefill_length=3)
+    assert result.candidate_full.passed and not result.passed
+    for comparison in (result.candidate_incremental, result.incremental_full):
+        failure = next(f for f in comparison.failures if f.kind == kind)
+        assert "vocabulary index 42" in failure.detail
+        if row is not None:
+            assert failure.index == row
+
+
+def test_tokenwise_reference_preserves_borrowed_logits_with_compact_predictions(monkeypatch):
+    base, reference = models()
+    forward = reference.forward
+    borrowed = torch.empty(1, 1, reference.config.vocab_size)
+
+    def reuse(*args, **kwargs):
+        out = forward(*args, **kwargs)
+        if kwargs["input_ids"].shape[1] == 1:
+            out.logits = borrowed.copy_(out.logits)
+        return out
+
+    monkeypatch.setattr(reference, "forward", reuse)
+    with closing(CudaGraphTarget(base, capacity=16, max_block_tokens=4, capture_predictions=True, replay=False)) as target:
+        result = check_forward_paths(target, reference, [3, 5, 7], [11, 13, 17], reference_prefill_length=1)
+    assert result.passed and result.predictions_full.passed and result.predictions_incremental.passed
+
+
+@pytest.mark.parametrize("length", [True, 0, -1, 1.5, 4])
+def test_tokenwise_reference_rejects_invalid_boundary_before_execution(monkeypatch, length):
+    target, reference = models()
+    monkeypatch.setattr(reference, "forward", lambda *a, **kw: pytest.fail("reference ran"))
+    with pytest.raises(ValueError, match="reference_prefill_length"):
+        check_forward_paths(target, reference, [3, 5, 7], [11], reference_prefill_length=length)
+
+
+@pytest.mark.parametrize("fault", ["cache_length", "cache_shape", "scores_shape", "scores_dtype"])
+def test_tokenwise_reference_rejects_bad_intermediate_result(monkeypatch, fault):
+    target, reference = models()
+    forward = reference.forward
+
+    def damaged(*args, **kwargs):
+        out = forward(*args, **kwargs)
+        if kwargs["input_ids"].shape[1] == 1 and out.past_key_values.get_seq_length() == 5:
+            if fault == "cache_length":
+                out.past_key_values.get_seq_length = lambda: 99
+            elif fault == "cache_shape":
+                layer = out.past_key_values.layers[0]
+                layer.values = layer.values[..., :-1, :]
+            elif fault == "scores_shape":
+                out.logits = out.logits[..., :-1]
+            else:
+                out.logits = out.logits.double()
+        return out
+
+    monkeypatch.setattr(reference, "forward", damaged)
+    monkeypatch.setattr(target, "prefill", lambda *a, **kw: pytest.fail("candidate ran"))
+    with pytest.raises(ValueError, match="reference"):
+        check_forward_paths(target, reference, [3, 5, 7], [11, 13, 17], reference_prefill_length=2)
+
+
 def test_candidate_cancellation_propagates(monkeypatch):
     target, reference = models()
     def interrupted(*args):

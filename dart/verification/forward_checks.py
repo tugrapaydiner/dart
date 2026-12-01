@@ -45,6 +45,7 @@ class ForwardCheck:
     incremental_full: ForwardComparison
     predictions_full: PredictionComparison | None = None
     predictions_incremental: PredictionComparison | None = None
+    reference_prefill_length: int | None = None
 
     @property
     def passed(self) -> bool:
@@ -62,28 +63,52 @@ class _Snapshot:
     prefill_logits: torch.Tensor
 
 
-def _snapshot(logits, cache, length, prefill_logits):
+def _copy_cache(cache):
     pairs = _cache_pairs(cache)
     if not pairs:
         raise ValueError("forward checks require a populated KV cache")
-    return _Snapshot(logits.detach().clone(),
-                     tuple(tuple(tensor.detach().clone() for tensor in pair) for pair in pairs), length, prefill_logits)
+    return tuple(tuple(tensor.detach().clone() for tensor in pair) for pair in pairs)
 
 
-def _reference_snapshot(output, width, length, vocab, *, prefill_logits=None):
-    full = prefill_logits is None
-    if output.logits.shape != (1, length if full else width, vocab):
+def _snapshot(logits, cache, length, prefill_logits):
+    return _Snapshot(logits.detach().clone(), _copy_cache(cache), length, prefill_logits)
+
+
+def _check_reference_output(output, rows, length, vocab):
+    if output.logits.shape != (1, rows, vocab):
         raise ValueError("reference returned an invalid logit shape")
     cache = output.past_key_values
     if hasattr(cache, "get_seq_length") and int(cache.get_seq_length()) != length:
         raise ValueError("reference returned an invalid cache length")
-    if full:
-        prefill_logits = output.logits[0, -width - 1].detach().clone()
-    snapshot = _snapshot(output.logits[0, -width:], cache, length, prefill_logits)
-    if (snapshot.logits.shape != (width, vocab)
-            or any(tensor.ndim != 4 or tensor.shape[-2] != length for pair in snapshot.cache for tensor in pair)):
-        raise ValueError("reference returned invalid logit or cache shapes")
-    return snapshot
+    pairs = _cache_pairs(cache)
+    if not pairs or any(t.ndim != 4 or t.shape[-2] != length for pair in pairs for t in pair):
+        raise ValueError("reference returned invalid cache shapes")
+
+
+def _cached_reference(model, prefix, tokens, prefill_length):
+    start = len(prefix) if prefill_length is None else prefill_length
+    stride = len(tokens) if prefill_length is None else 1
+    ids = torch.tensor([prefix + tokens], dtype=torch.long, device=model.device)
+    mask = torch.ones_like(ids)
+    vocab = model.config.vocab_size
+    output = model(input_ids=ids[:, :start], attention_mask=mask[:, :start], use_cache=True)
+    _check_reference_output(output, start, start, vocab)
+    score_format = output.logits.dtype, output.logits.device
+    for pos in range(start, ids.shape[1], stride):
+        if pos == len(prefix):
+            prefill_logits = output.logits[0, -1].detach().clone()
+        cache = output.past_key_values
+        del output
+        end = pos + stride
+        output = model(input_ids=ids[:, pos:end], attention_mask=mask[:, :end], past_key_values=cache, use_cache=True)
+        _check_reference_output(output, stride, end, vocab)
+        if prefill_length is not None and (output.logits.dtype, output.logits.device) != score_format:
+            raise ValueError("reference changed logit dtype or device during tokenwise decoding")
+        if pos == len(prefix):
+            logits = output.logits.new_empty((len(tokens), vocab))
+        if pos >= len(prefix):
+            logits[pos - len(prefix):end - len(prefix)].copy_(output.logits[0])
+    return _Snapshot(logits, _copy_cache(output.past_key_values), ids.shape[1], prefill_logits)
 
 
 def _same_bits(actual, expected):
@@ -171,14 +196,18 @@ def _validate(target, reference, prefix, tokens):
 
 @torch.inference_mode()
 def check_forward_paths(target, reference_model, prefix: Sequence[int], tokens: Sequence[int], *,
-                        atol: float = 2e-6, rtol: float = 2e-5) -> ForwardCheck:
+                        atol: float = 2e-6, rtol: float = 2e-5,
+                        reference_prefill_length: int | None = None) -> ForwardCheck:
     """Check one block of 1..16 tokens with three independent cache paths.
 
     Supply idle, separate eval-mode models with matching weights and settings.
-    The reference computes full-prefix and native cached forwards; the target
-    uses its own prefill/forward methods. Each pair checks the prompt's next-token
-    logits and winning ID as well as the block. The logits_bitwise flag describes
-    the block rows. Every comparison must pass.
+    The reference computes the full sequence and a separate cached forward.
+    By default it prefills the supplied prefix and appends the block in one call.
+    Set reference_prefill_length to the original prompt length to advance through
+    the remaining prefix and block one token at a time. The target uses its own
+    prefill and block methods in both modes. Each pair checks the next-token logits
+    and winning ID at the end of the supplied prefix and on every block row.
+    The logits_bitwise flag describes the block rows. Every comparison must pass.
     Targets with compact predictions enabled also check their IDs and KV from
     a fresh prefill against the same two references. Logit and cache dtypes
     are preserved and must match within each pair.
@@ -189,22 +218,16 @@ def check_forward_paths(target, reference_model, prefix: Sequence[int], tokens: 
     _validate_tolerances(atol, rtol)
     _validate(target, reference_model, prefix, tokens)
     prefix, tokens = tuple(prefix), tuple(tokens)
+    if reference_prefill_length is not None and (type(reference_prefill_length) is not int
+                                                or not 1 <= reference_prefill_length <= len(prefix)):
+        raise InvalidCheckCase("reference_prefill_length must be an integer from 1 through the prefix length")
     length, width = len(prefix) + len(tokens), len(tokens)
     output = _reference_forward(reference_model, (*prefix, *tokens))
-    full = _reference_snapshot(output, width, length, reference_model.config.vocab_size)
+    _check_reference_output(output, length, length, reference_model.config.vocab_size)
+    full = _snapshot(output.logits[0, -width:], output.past_key_values, length,
+                     output.logits[0, -width - 1].detach().clone())
     del output
-    prefill = _reference_forward(reference_model, prefix)
-    if prefill.logits.shape != (1, len(prefix), reference_model.config.vocab_size):
-        raise ValueError("reference returned an invalid prefill logit shape")
-    prefill_logits = prefill.logits[0, -1].detach().clone()
-    cache = prefill.past_key_values
-    del prefill
-    ids = torch.tensor([tokens], dtype=torch.long, device=reference_model.device)
-    mask = torch.ones((1, length), dtype=torch.long, device=reference_model.device)
-    output = reference_model(input_ids=ids, attention_mask=mask, past_key_values=cache, use_cache=True)
-    incremental = _reference_snapshot(output, width, length, reference_model.config.vocab_size,
-                                      prefill_logits=prefill_logits)
-    del cache, output
+    incremental = _cached_reference(reference_model, prefix, tokens, reference_prefill_length)
     reference_check = _compare(incremental, full, atol=atol, rtol=rtol)
     try:
         state, prefill_logits = _candidate_prefill(target, prefix)
@@ -227,4 +250,5 @@ def check_forward_paths(target, reference_model, prefix: Sequence[int], tokens: 
         except Exception as error:
             failure = PredictionComparison((CheckFailure("exception", detail=f"{type(error).__name__}: {error}"),))
             predictions_full = predictions_incremental = failure
-    return ForwardCheck(against_full, against_incremental, reference_check, predictions_full, predictions_incremental)
+    return ForwardCheck(against_full, against_incremental, reference_check, predictions_full, predictions_incremental,
+                        reference_prefill_length)
