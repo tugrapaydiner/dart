@@ -59,12 +59,13 @@ def propose(drafter, prompt, budget, sampling):
 
 
 @contextmanager
-def count_forwards(target):
+def count_forwards(target, *, passive=False):
     calls = []
 
     def record(module, args, kwargs):
         calls.append(kwargs['input_ids'].shape[-1])
 
+    record._dart_observer = passive
     with target.model.register_forward_pre_hook(record, with_kwargs=True):
         yield calls
 
@@ -312,6 +313,101 @@ def test_compressed_drafting_also_skips_the_unused_forward(models, budget):
         assert len(drafter.propose(prompt, budget)) == budget
     assert calls == [len(prompt)] + [1] * (budget - 1)
     assert drafter._state.seq_len == len(prompt)
+
+
+@pytest.mark.parametrize("tail,reads", [
+    ([8, 9, 10, 11, 12, 13, 14], 2), ([8, 9, 4, 11], 2), ([4, 9, 10], 3),
+    ([8, 9], 1), ([8], 1), ([], 1),
+])
+@torch.inference_mode()
+def test_ar_retained_reads_only_new_inputs(counting_tokens, tail, reads):
+    target, reference = counting_tokens
+    prompt = [5, 6, 7]
+    lane = ARDrafter(target, retain_draft_cache=True)
+    assert lane.propose(prompt, 6) == [8, 9, 10, 11, 12, 13]
+    assert lane._processed == prompt and lane._state.seq_len == len(prompt)
+    context = prompt + tail
+    expected = reference(input_ids=torch.tensor([context]), use_cache=True)
+    with count_forwards(target, passive=True) as calls:
+        assert lane.propose(context, 1) == [int(expected.logits[0, -1].argmax())]
+    assert calls == [reads] and lane._processed == context
+    for live, fresh in zip(lane._state.cache.layers, expected.past_key_values.layers, strict=True):
+        torch.testing.assert_close(live.keys, fresh.keys, atol=2e-6, rtol=2e-5)
+        torch.testing.assert_close(live.values, fresh.values, atol=2e-6, rtol=2e-5)
+
+
+@pytest.mark.parametrize("change,reads", [
+    ("reset", 7), ("finish_request", 7), ("new_prompt", 7), ("hook", 4), ("disabled", 4),
+])
+def test_ar_retained_falls_back_after_request_or_model_changes(counting_tokens, change, reads):
+    target, reference = counting_tokens
+    prompt, tail = [5, 6, 7], [8, 9, 10, 11]
+    lane = ARDrafter(target, retain_draft_cache=change != "disabled")
+    lane.propose(prompt, 6)
+    if change in ("reset", "finish_request"):
+        getattr(lane, change)()
+    if change == "new_prompt":
+        prompt = [4, 6, 7]
+    context = prompt + tail
+    expected, _ = reference_proposals(reference, context, 1, False, None)
+    with count_forwards(target, passive=change != "hook") as calls:
+        assert lane.propose(context, 1) == expected
+    assert calls == [reads]
+
+
+def test_ar_retained_sampling_preserves_draws_and_probabilities(models):
+    target, _ = models
+    lane = ARDrafter(target, retain_draft_cache=True, seed=17)
+    plain = ARDrafter(target, seed=17)
+    prompt = [5, 6, 7]
+    drafts = lane.propose(prompt, 5)
+    assert plain.propose(prompt, 5) == drafts
+    context = prompt + drafts
+    with count_forwards(target, passive=True) as calls:
+        sampled, rows = lane.propose_with_probs(context, 3)
+    expected, probabilities = plain.propose_with_probs(context, 3)
+    assert calls == [5, 1, 1] and sampled == expected and torch.equal(rows, probabilities)
+    assert torch.equal(lane.gen.get_state(), plain.gen.get_state())
+    with count_forwards(target, passive=True) as calls:
+        assert lane.propose(context + sampled, 1) == plain.propose(context + sampled, 1)
+    assert calls == [3, 3]
+
+
+def test_ar_retained_retry_after_a_failed_append(models):
+    target, reference = models
+    lane = ARDrafter(target, retain_draft_cache=True)
+    prompt = [5, 6, 7]
+    context = prompt + lane.propose(prompt, 6)
+
+    def fail(module, args, output):
+        raise RuntimeError("failed after append")
+
+    fail._dart_observer = True
+    with target.model.register_forward_hook(fail), pytest.raises(RuntimeError, match="after append"):
+        lane.propose(context, 1)
+    assert lane._state is None and lane._processed == []
+    expected, _ = reference_proposals(reference, context, 1, False, None)
+    with count_forwards(target, passive=True) as calls:
+        assert lane.propose(context, 1) == expected
+    assert calls == [len(context)]
+
+
+def test_ar_retained_config_checks_before_loading(counting_tokens, monkeypatch):
+    target, _ = counting_tokens
+    with patch.object(factory, "build_target", side_effect=AssertionError):
+        for value in (0, 1, None, "true"):
+            with pytest.raises(ValueError, match="retain_draft_cache"):
+                factory.build_lane("ar_draft", {"retain_draft_cache": value}, target)
+            with pytest.raises(ValueError, match="retain_draft_cache"):
+                ARDrafter(target, retain_draft_cache=value)
+    monkeypatch.setattr(factory, "build_target", lambda spec: target)
+    lane = factory.build_lane("ar_draft", {"retain_draft_cache": True, "lookup_tokens": 4}, target)
+    prompt = [5, 6, 7, 8, 9, 10, 3, 5]
+    drafts = lane.propose(prompt, 6)
+    assert drafts == [6, 7, 8, 9, 10, 11]
+    with count_forwards(target, passive=True) as calls:
+        assert lane.propose(prompt + drafts, 1) == [12]
+    assert calls == [1]
 
 
 @pytest.mark.parametrize('compressed', [False, True])

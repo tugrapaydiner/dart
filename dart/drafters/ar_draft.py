@@ -45,10 +45,11 @@ from dart.verification.block_verify import verify_block_greedy
 from dart.verification.sampling import _softmax_with_temperature
 
 
-def _validate_lookup_tokens(width: int) -> int:
+def _validate_ar_options(width: int, retain_draft_cache: bool) -> None:
     if type(width) is not int or width < 0 or width == 1:
         raise ValueError("lookup_tokens must be zero or an integer >= 2")
-    return width
+    if type(retain_draft_cache) is not bool:
+        raise ValueError("retain_draft_cache must be a boolean")
 
 
 class ARDrafter:
@@ -62,11 +63,17 @@ class ARDrafter:
         *,
         owns_model: bool = False,
         lookup_tokens: int = 0,
+        retain_draft_cache: bool = False,
     ) -> None:
-        """Set lookup_tokens to at least two to check copied spans during greedy drafting."""
+        """Set lookup_tokens >= 2 to check copied spans in greedy drafts.
+
+        retain_draft_cache reuses accepted input rows on native FP32 CPU models.
+        """
         if type(owns_model) is not bool:
             raise ValueError("owns_model must be a boolean")
-        self.lookup_tokens = _validate_lookup_tokens(lookup_tokens)
+        _validate_ar_options(lookup_tokens, retain_draft_cache)
+        self.lookup_tokens = lookup_tokens
+        self.retain_draft_cache = retain_draft_cache
         self._lookup = NGramDrafter(min_ngram=2) if lookup_tokens else None
         self.dm = draft_model
         self._owns_model = owns_model
@@ -75,10 +82,12 @@ class ARDrafter:
         self.gen = torch.Generator(device=draft_model.device).manual_seed(seed)
         self._state: Optional[TargetState] = None
         self._processed: list[int] = []
+        self._retained: Optional[tuple[TargetState, tuple[int, ...], TargetState]] = None
 
     def reset(self) -> None:
         self._state = None
         self._processed = []
+        self._retained = None
 
     def finish_request(self) -> None:
         self.reset()
@@ -89,6 +98,7 @@ class ARDrafter:
 
     def close(self) -> None:
         """Close the draft model when this drafter owns it; shared models stay open."""
+        self._retained = None
         if self._owns_model and not self._model_closed:
             close = getattr(self.dm, "close", None)
             if close is not None:
@@ -150,6 +160,33 @@ class ARDrafter:
     def _is_extension(self, committed: list[int]) -> bool:
         n = len(self._processed)
         return len(committed) >= n and committed[:n] == self._processed
+
+    def _retain_inputs(self, length: int, drafts: list[int]) -> None:
+        if len(drafts) < 2:
+            return
+        state = self._state
+        layers = self._verified_layers(state, length + len(drafts) - 1, _AR_PROPOSE, _AR_CACHE)
+        if layers:
+            cache = copy(state.cache)
+            cache.layers = [copy(layer) for layer in layers]  # Cropping rebinds each layer's tensors.
+            self._retained = state, tuple(drafts[:-1]), TargetState(cache)
+
+    def _restore_inputs(self, committed: list[int]) -> None:
+        retained, self._retained = self._retained, None
+        if retained is None:
+            return
+        owner, tokens, saved = retained
+        base = len(self._processed)
+        if owner is not self._state or owner._failed or owner.seq_len != base or not self._is_extension(committed):
+            return
+        end = base
+        for token in tokens:
+            if end >= len(committed) - 1 or committed[end] != token:
+                break
+            end += 1
+        if end > base and self._verified_layers(saved, base + len(tokens), _AR_PROPOSE, _AR_CACHE):
+            self.dm.crop(saved, end)  # Leave the last committed token for its logits.
+            self._state, self._processed = saved, committed[:end]
 
     def _budget(self, committed: list[int], max_tokens: int) -> int:
         """Drafts that fit the draft model; the final draft needs no forward."""
@@ -214,10 +251,16 @@ class ARDrafter:
     ) -> tuple[list[int], Optional[Tensor]]:
         max_tokens = self._budget(committed, max_tokens)
         if max_tokens <= 0:
+            self._retained = None
             return [], None
         temperature = self.sample_temperature
         rng_state = self.gen.get_state() if sampling else None
         try:
+            retain = self.retain_draft_cache and not sampling and _native_method(self.dm.crop, self.dm, _TARGET_CROP)
+            if retain:
+                self._restore_inputs(committed)
+            else:
+                self._retained = None
             last_logits = self._sync(committed)
             rows: list[Tensor] = []
             if sampling:
@@ -234,6 +277,8 @@ class ARDrafter:
                 drafts = self._lookup_rollout(committed, last_logits, max_tokens)
             else:
                 drafts = _greedy_rollout(self.dm, self._state, last_logits, max_tokens)
+            if retain:
+                self._retain_inputs(len(committed), drafts)
             self.dm.crop(self._state, len(committed))
             self._processed = list(committed)
             return drafts, torch.stack(rows) if sampling else None
@@ -248,6 +293,7 @@ class ARDrafter:
 
 
 _TARGET_BLOCK = TargetModel.forward_block
+_TARGET_CROP = TargetModel.crop
 _TARGET_RUN = TargetModel._run_model
 _AR_PROPOSE = ARDrafter.propose
 _AR_CACHE = ARDrafter._make_cache
