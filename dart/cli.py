@@ -42,7 +42,9 @@ def _parser() -> argparse.ArgumentParser:
     calibrate.add_argument("--repeats", type=int, default=3, help="measured passes after one warm-up, 1-100 (default: 3)")
     calibrate.add_argument("--seed", type=int, default=17, help="seed for draft IDs and shape order (default: 17)")
     calibrate.add_argument("--outcome", choices=("reject", "accept-first", "accept-last"), default="reject",
-                           help="reject all drafts or accept one, in the first or last sibling slot")
+                           help="reject all siblings or accept the first or last sibling")
+    calibrate.add_argument("--block-accepts", type=int, choices=range(9), metavar="N",
+                           help="match up to N tokens per block, 0-8 (default: 0 for reject, 1 otherwise)")
     for command in (check, bench):
         command.add_argument("--policy", choices=("fixed", "time", "cost_table", "adaptive_lookup"),
                              help="model policy (default: fixed); cost_table tries block/tree drafts")

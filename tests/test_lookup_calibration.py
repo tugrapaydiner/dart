@@ -32,7 +32,7 @@ def inputs(tmp_path, monkeypatch):
     return ["calibrate", "--model", str(model), "--prompt-file", str(prompt), "--out", str(output)], output, loaded
 
 
-@pytest.mark.parametrize("extra", [[], ["--outcome", "accept-last"]])
+@pytest.mark.parametrize("extra", [[], ["--outcome", "accept-last"], ["--block-accepts", "4"]])
 def test_calibration_command_produces_a_lookup_preset(inputs, extra):
     args, out, loaded = inputs
     assert cli.main([*args, "--repeats", "1", *extra]) == 0
@@ -85,6 +85,66 @@ def test_accepted_calibration_refuses_terminal_correction(monkeypatch):
         calib.measure_lookup_costs(target, [3], outcome="accept-first")
 
 
+@pytest.mark.parametrize("outcome,depth", [("reject", 3), ("accept-last", 8), ("accept-first", 0)])
+def test_block_accepts_separates_chains_and_siblings(monkeypatch, outcome, depth):
+    from benchmarks import lookup_calibration as calib
+
+    target = build_tiny_target()
+    target.model.lm_head.weight.detach().zero_()
+    target.model.config.max_position_embeddings = 24
+    prompt = [3] * 15  # Exactly nine positions remain for the longest chain.
+    verifier = calib.verify_tree_greedy
+    seen = Counter()
+
+    def check(target, state, pending, tree, **kwargs):
+        assert state.seq_len == len(prompt)
+        fan = tree.parent.count(-1) > 1
+        if fan:
+            hits = int(outcome != "reject")
+            row = len(tree) if outcome == "accept-last" else hits
+            assert [i for i, token in enumerate(tree.tokens, 1) if token == 0] == ([row] if hits else [])
+        else:
+            hits = row = min(depth, len(tree))
+            assert tree.tokens[:hits] == [0] * hits and 0 not in tree.tokens[hits:]
+        result = verifier(target, state, pending, tree, **kwargs)
+        assert result.committed == [0] * (hits + 1) and result.n_draft_accepted == hits
+        assert result.hidden_index == row and state.seq_len == len(prompt) + hits + 1
+        seen[fan, len(tree)] += 1
+        return result
+
+    monkeypatch.setattr(calib, "verify_tree_greedy", check)
+    calib.measure_lookup_costs(target, prompt, repeats=1, outcome=outcome, block_accepts=depth)
+    assert len(seen) == 23 and set(seen.values()) == {2}
+
+
+def test_block_accepts_can_end_before_eos(monkeypatch):
+    from benchmarks import lookup_calibration as calib
+
+    target = build_tiny_target()
+    target.eos_token_ids = frozenset({7})
+
+    def predict_next(model, args, kwargs, output):
+        tokens = kwargs["input_ids"][:, -output.logits.size(1):]
+        ids = (tokens + 1) % output.logits.size(-1)
+        output.logits.zero_().scatter_(-1, ids.unsqueeze(-1), 1)
+
+    with target.model.register_forward_hook(predict_next, with_kwargs=True):
+        calib.measure_lookup_costs(target, [3], repeats=1, block_accepts=2)  # Accept 5, 6 and return EOS.
+        monkeypatch.setattr(calib, "verify_tree_greedy", lambda *a, **kw: pytest.fail("unexpected sweep"))
+        with pytest.raises(ValueError, match="nonterminal"):
+            calib.measure_lookup_costs(target, [3], repeats=1, block_accepts=3)
+
+
+@pytest.mark.parametrize("depth", [-1, 9, True, 1.5])
+def test_block_accepts_requires_a_supported_depth(monkeypatch, depth):
+    from benchmarks.lookup_calibration import measure_lookup_costs
+
+    target = build_tiny_target()
+    monkeypatch.setattr(target, "prefill", lambda *args: pytest.fail("unexpected prefill"))
+    with pytest.raises(ValueError, match="block_accepts"):
+        measure_lookup_costs(target, [3], block_accepts=depth)
+
+
 def test_accepted_calibration_preserves_seeded_shape_order(monkeypatch):
     from benchmarks import lookup_calibration as calib
 
@@ -100,9 +160,9 @@ def test_accepted_calibration_preserves_seeded_shape_order(monkeypatch):
     monkeypatch.setattr(calib, "verify_tree_greedy", record)
     calib.measure_lookup_costs(target, [3, 4], repeats=1)
     expected = order.copy()
-    for outcome in ("accept-first", "accept-last"):
+    for outcome, depth in (("accept-first", None), ("accept-last", None), ("reject", 4), ("accept-last", 8)):
         order.clear()
-        calib.measure_lookup_costs(target, [3, 4], repeats=1, outcome=outcome)
+        calib.measure_lookup_costs(target, [3, 4], repeats=1, outcome=outcome, block_accepts=depth)
         assert order == expected
 
 
