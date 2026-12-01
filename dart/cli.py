@@ -51,7 +51,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--policy", choices=("fixed", "time", "cost_table", "adaptive_lookup"),
                              help="model policy (default: fixed); cost_table tries block/tree drafts")
         command.add_argument("--lookup-costs", metavar="FILE",
-                             help="select adaptive lookup using local JSON block_costs and optional tree_costs, keyed by row count")
+                             help="select adaptive lookup using local JSON block_costs or block_outcomes and optional tree_costs")
         command.add_argument("--norm-control", action="store_true", help="compare with original RMSNorm; requires --native-rms-norm")
         command.add_argument("--corpus", help="versioned corpus directory; otherwise generate the fixed pilot")
         command.add_argument("--split", choices=("train", "validation", "test"), default="validation")

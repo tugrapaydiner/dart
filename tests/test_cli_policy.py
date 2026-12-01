@@ -74,6 +74,20 @@ def policy_model(tmp_path, monkeypatch):
     return directory, built, outputs
 
 
+def test_block_outcome_prices_feed_the_check_command(policy_model, tmp_path):
+    directory, built, outputs = policy_model
+    table = {str(rows): {str(hits): 0.2 + 0.01 * hits for hits in range(rows)} for rows in range(2, 10)}
+    table["1"] = {"0": 4}
+    path, out = tmp_path / "costs.json", tmp_path / "check.json"
+    path.write_text(json.dumps({"block_outcomes": table}), encoding="utf-8")
+    assert cli.main(["check", "--model", str(directory), "--lookup-costs", str(path), "--out", str(out)]) == 0
+    report = json.loads(out.read_text())
+    assert report["summary"]["exact_match_rate"] == 1
+    assert report["preset"]["lanes"]["adaptive_lookup"]["block_outcomes"] == table
+    assert len(built) == 1 and built[0]._closed
+    assert any(r.n_draft_proposed for output in outputs for r in output.rounds)
+
+
 @pytest.mark.parametrize("command", ["check", "bench"])
 def test_lookup_costs_drive_checked_tree_requests(policy_model, tmp_path, monkeypatch, command):
     from dart.drafters.adaptive_lookup import AdaptiveLookupDrafter

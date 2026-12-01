@@ -297,3 +297,47 @@ def test_config_builds_a_priced_lane_for_the_target():
     config["lanes"]["adaptive_lookup"] = {}
     with pytest.raises(ValueError, match="one row"):
         build_engine(config)
+
+
+@pytest.mark.parametrize("costs, expected", [
+    ([1, 11, 1], []),
+    ([1, 10.5, 1], [7, 3]),
+    ([6, 0.5, 0.5], [7, 3]),
+])
+def test_block_outcome_prices_weigh_each_accepted_depth(costs, expected):
+    table = {"1": {"0": 2}, "3": {str(i): c for i, c in enumerate(costs)}}
+    drafter = AdaptiveLookupDrafter({3: 100}, {}, block_outcomes=table)
+    tokens = [1, 7, 3, 1]  # Zero, one and two hits have probabilities 1/2, 1/4 and 1/4.
+    assert drafter.propose(tokens, 2) == expected
+    assert drafter.propose_tree(tokens, 2) == DraftTree.chain(expected)
+
+
+def test_block_outcome_prices_learn_from_history_and_keep_sibling_costs():
+    table = {1: {0: 2}, 3: {0: 8, 1: 8, 2: 0.125}}
+    drafter = AdaptiveLookupDrafter({}, {3: 0.1}, block_outcomes=table)
+    table[3][2] = 1000
+    assert drafter.propose([1, 7, 3, 1], 2) == []
+    assert drafter.propose([1, 7, 3] * 12 + [1], 2) == [7, 3]
+    assert drafter.propose_tree([4, 9], 1) == DraftTree.from_branches([[9], [4]])
+    assert drafter.propose_tree([4, 9], 1, max_nodes=1) == DraftTree.chain([])
+
+
+@pytest.mark.parametrize("surface", [
+    [], {"01": {0: 1}}, {10: {}}, {2: {1: 1}},
+    {2: {0: 1, 2: 2}}, {2: {0: 2, "0": 1}}, {2: {False: 3, 1: 2}},
+    {2: {0: 1, 1: float("inf")}}, {"2": {0: 1, 1: 1}, 2: {0: 1, 1: 2}},
+])
+def test_block_outcome_prices_reject_incomplete_or_invalid_shapes(surface):
+    with pytest.raises(ValueError):
+        AdaptiveLookupDrafter({1: 2}, {}, block_outcomes=surface)
+
+
+def test_uniform_block_outcome_prices_match_scalar_choices_at_each_budget():
+    costs = {1: 2.0, 2: 2.5, 3: 2.75, 5: 3.0, 9: 3.75}
+    grid = {rows: {hits: cost for hits in range(rows)} for rows, cost in costs.items()}
+    scalar = AdaptiveLookupDrafter(costs)
+    measured = AdaptiveLookupDrafter(block_outcomes=grid)
+    tokens = [4, 7, 4, 8, 4, 9, 4, 7, 4, 8] * 2
+    for end in range(1, len(tokens) + 1):
+        for budget in (1, 2, 4, 8):
+            assert measured.propose(tokens[:end], budget) == scalar.propose(tokens[:end], budget)

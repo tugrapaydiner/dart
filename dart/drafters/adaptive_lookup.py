@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Collection, Mapping
+from itertools import pairwise
+from math import fsum
 from numbers import Real
 from sys import float_info
 from threading import local
@@ -13,17 +15,22 @@ from dart.verification.tree_verify import DraftTree
 _MAX_ROOTS = 15
 _ROOT_WIDTHS = {f"roots{n}": n for n in (2, 4, 8, _MAX_ROOTS)}
 _COPY_WIDTHS = {"copy2": 2, "copy4": 4, "copy8": 8}
-_ROW_KEYS = {str(rows): rows for rows in range(1, 17)}
+_ROW_KEYS = {str(rows): rows for rows in range(17)}
 
 
-def _costs(values: Mapping, minimum_rows: int) -> dict[int, float]:
+def _row_count(key, minimum: int, maximum: int) -> int:
+    rows = _ROW_KEYS.get(key, key)  # JSON object keys are strings.
+    if type(rows) is not int or not minimum <= rows <= maximum:
+        raise ValueError(f"verification costs require integer row counts from {minimum} to {maximum}")
+    return rows
+
+
+def _costs(values: Mapping, minimum_rows: int, maximum_rows: int = 16) -> dict[int, float]:
     if not isinstance(values, Mapping):
         raise ValueError("verification costs must map row counts to elapsed times")
     result = {}
     for key, cost in values.items():
-        rows = _ROW_KEYS.get(key, key)  # JSON object keys are strings.
-        if type(rows) is not int or not minimum_rows <= rows <= 16:
-            raise ValueError(f"verification costs require integer row counts from {minimum_rows} to 16")
+        rows = _row_count(key, minimum_rows, maximum_rows)
         if rows in result:
             raise ValueError(f"duplicate verification cost for {rows} rows")
         if isinstance(cost, bool) or not isinstance(cost, Real) or not 0 < cost <= float_info.max or float(cost) == 0:
@@ -32,14 +39,30 @@ def _costs(values: Mapping, minimum_rows: int) -> dict[int, float]:
     return result
 
 
-def lookup_cost_tables(tables: Mapping | None) -> dict[str, dict[int, float]]:
+def lookup_cost_tables(tables: Mapping | None) -> dict[str, dict]:
     """Validate measured costs and normalize row keys from Python or JSON."""
-    if not isinstance(tables, Mapping) or "block_costs" not in tables or tables.keys() - {"block_costs", "tree_costs"}:
-        raise ValueError("lookup costs require block_costs and optional tree_costs")
-    block = _costs(tables["block_costs"], 1)
+    if not isinstance(tables, Mapping) or tables.keys() - {"block_costs", "tree_costs", "block_outcomes"}:
+        raise ValueError("lookup costs require block_costs or block_outcomes and optional tree_costs")
+    block = _costs(tables.get("block_costs", {}), 1)
+    result = {"block_costs": block, "tree_costs": _costs(tables.get("tree_costs", {}), 3)}
+    if "block_outcomes" in tables:
+        supplied = tables["block_outcomes"]
+        if not isinstance(supplied, Mapping):
+            raise ValueError("block_outcomes must map row counts to accepted-depth costs")
+        outcomes = {}
+        for key, entries in supplied.items():
+            rows = _row_count(key, 1, 9)
+            if rows in outcomes:
+                raise ValueError(f"duplicate block outcomes for {rows} rows")
+            curve = _costs(entries, 0, rows - 1)
+            if len(curve) != rows:
+                raise ValueError(f"block outcomes for {rows} rows require every accepted depth from 0 to {rows - 1}")
+            outcomes[rows] = curve
+            block[rows] = curve[0]  # The measured curve replaces the scalar at this width.
+        result["block_outcomes"] = outcomes
     if 1 not in block:
-        raise ValueError("block_costs must include one row for greedy decoding")
-    return {"block_costs": block, "tree_costs": _costs(tables.get("tree_costs", {}), 3)}
+        raise ValueError("lookup block costs must include one row for greedy decoding")
+    return result
 
 
 class _History:
@@ -175,29 +198,45 @@ class _History:
         pending.extend((self.context, name, 1, paths) for name, paths in self.copies.items())
         self.pending = pending
 
-    def expected_advance(self, name, depth):
+    def _path_survival(self, name, depth):
         if not self.context[0]:
             hits = sum(self.root_hits[:_ROOT_WIDTHS[name]])
             trials = self.root_trials + 1
             prior = (hits + 0.5) / trials
-            return 1.0 + (hits + prior) / trials
+            yield (hits + prior) / trials
+            return
         if name in _COPY_WIDTHS:
             name = "copy"  # Shorter offers follow the same first branch.
-        survival = advance = 1.0
+        survival = 1.0
         for step in range(1, depth + 1):
             hits, seen = self.survival.get((None, name, step), (0, 0))
             prior = (hits + 0.5) / (seen + 1)
             hits, seen = self.survival.get((self.context, name, step), (0, 0))
             survival *= (hits + prior) / (seen + 1)
+            yield survival
+
+    def expected_advance(self, name, depth):
+        advance = 1.0
+        for survival in self._path_survival(name, depth):
             advance += survival
         return advance
+
+    def cost_per_token(self, name, depth, cost):
+        if not isinstance(cost, tuple):
+            return cost / self.expected_advance(name, depth)
+        reach = (1.0, *self._path_survival(name, depth), 0.0)
+        advance = sum(reach)
+        return fsum(elapsed * ((before - after) / advance)  # Exactly this many drafts survive.
+                    for elapsed, (before, after) in zip(cost, pairwise(reach), strict=True))
 
 
 class AdaptiveLookupDrafter:
     """Price recent continuations and frequent roots using confirmed tokens.
 
     Costs are elapsed times in any common unit, keyed by forward row count
-    including the pending token. Supply block row 1 for greedy fallback.
+    including the pending token. Optional block_outcomes maps each measured
+    width to costs at every accepted depth. It overrides scalar block prices
+    at those widths. Supply block row 1 for greedy fallback.
     Missing shapes are skipped. With the tree verifier the drafter can choose
     several branches. The block verifier uses linear candidates. Both support
     up to eight draft positions and fifteen nodes. Requests longer than
@@ -207,10 +246,19 @@ class AdaptiveLookupDrafter:
     name = "adaptive_lookup"
     requires_entropy = False
 
-    def __init__(self, block_costs: Mapping[int | str, float], tree_costs: Mapping[int | str, float], *,
-                 max_history: int = 1024, eos_token_ids: Collection[int] = ()) -> None:
-        tables = lookup_cost_tables({"block_costs": block_costs, "tree_costs": tree_costs})
+    def __init__(self, block_costs: Mapping[int | str, float] | None = None,
+                 tree_costs: Mapping[int | str, float] | None = None, *,
+                 block_outcomes: Mapping | None = None, max_history: int = 1024,
+                 eos_token_ids: Collection[int] = ()) -> None:
+        raw = {"block_costs": {} if block_costs is None else block_costs,
+               "tree_costs": {} if tree_costs is None else tree_costs}
+        if block_outcomes is not None:
+            raw["block_outcomes"] = block_outcomes
+        tables = lookup_cost_tables(raw)
         self._block = tables["block_costs"]
+        for rows, curve in tables.get("block_outcomes", {}).items():
+            if any(value != curve[0] for value in curve.values()):
+                self._block[rows] = tuple(curve[i] for i in range(rows))
         self._tree = tables["tree_costs"]
         if type(max_history) is not int or not 1 <= max_history <= 1024:
             raise ValueError("max_history must be an integer from 1 to 1024")
@@ -250,7 +298,7 @@ class AdaptiveLookupDrafter:
                 continue
             cost = (self._block if nodes == depth else self._tree).get(nodes + 1)
             if cost is not None:
-                rank = (cost / history.expected_advance(name, depth), nodes + 1)
+                rank = (history.cost_per_token(name, depth, cost), nodes + 1)
                 if rank < best:
                     best, choice = rank, paths
         if not history.context[0] and best[1] > 1:

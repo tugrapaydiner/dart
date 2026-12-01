@@ -136,6 +136,7 @@ def build_lane(name: str, spec: dict, target: TargetModel):
     if name == "adaptive_lookup":
         return AdaptiveLookupDrafter(
             spec.get("block_costs", {}), spec.get("tree_costs", {}),
+            block_outcomes=spec.get("block_outcomes"),
             max_history=spec.get("max_history", 1024), eos_token_ids=target.eos_token_ids,
         )
     if name == "ngram":
