@@ -28,8 +28,10 @@ def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repe
     config = target.model.config
     if getattr(target, "uses_replay_cache", False) or config._attn_implementation != "eager":
         raise ValueError("lookup calibration requires eager attention")
-    if not isinstance(prompt_ids, Sequence) or not 1 <= len(prompt_ids) <= min(1024, config.max_position_embeddings) - 16:
-        raise ValueError("provide a nonempty prompt with 16 free context positions")
+    max_block_rows = 9  # The pending token and eight drafts form the longest path.
+    limit = min(1024, config.max_position_embeddings)
+    if not isinstance(prompt_ids, Sequence) or not 1 <= len(prompt_ids) <= limit - max_block_rows:
+        raise ValueError(f"provide a nonempty prompt with {max_block_rows} free context positions")
     if any(type(token) is not int or not 0 <= token < config.vocab_size for token in prompt_ids):
         raise ValueError("prompt tokens must be integer IDs in the target vocabulary")
     eligible = [token for token in range(config.vocab_size) if token not in target.eos_token_ids]
@@ -49,7 +51,7 @@ def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repe
 
     rng = Random(seed)
     draft = rng.sample(candidates, 15)
-    arms = [("block_costs", DraftTree(draft[:n], list(range(-1, n - 1)))) for n in range(9)]
+    arms = [("block_costs", DraftTree(draft[:n], list(range(-1, n - 1)))) for n in range(max_block_rows)]
     arms.extend(("tree_costs", DraftTree(draft[:n], [-1] * n)) for n in range(2, 16))
     samples = {"block_costs": {}, "tree_costs": {}}
     for sweep in range(repeats + 1):

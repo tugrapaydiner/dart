@@ -68,6 +68,40 @@ def test_calibration_counts_real_shapes_and_discards_warmup(monkeypatch):
     assert all(v == pytest.approx(5) for curve in prices.values() for v in curve.values())
 
 
+def test_calibration_uses_logical_branch_depth():
+    from benchmarks.lookup_calibration import measure_lookup_costs
+
+    target = build_tiny_target()
+    target.model.config.max_position_embeddings = 24
+    prompt = [3] * 15
+    lengths = []
+
+    def observe(module, args, kwargs):
+        prefix = kwargs["past_key_values"].get_seq_length()
+        physical = prefix + kwargs["input_ids"].size(1)
+        positions = kwargs.get("position_ids")
+        logical = physical if positions is None else int(positions.max()) + 1
+        lengths.append((physical, logical))
+
+    with target.model.register_forward_pre_hook(observe, with_kwargs=True):
+        costs = measure_lookup_costs(target, prompt, repeats=1)
+    assert set(costs["block_costs"]) == set(range(1, 10))
+    assert set(costs["tree_costs"]) == set(range(3, 17))
+    assert max(logical for _, logical in lengths) == 24
+    assert (31, 17) in lengths  # The 15 siblings share one position.
+
+
+@pytest.mark.parametrize("model_limit, prompt_len", [(24, 16), (2048, 1016)])
+def test_calibration_rejects_first_oversized_chain(monkeypatch, model_limit, prompt_len):
+    from benchmarks.lookup_calibration import measure_lookup_costs
+
+    target = build_tiny_target()
+    target.model.config.max_position_embeddings = model_limit
+    monkeypatch.setattr(target, "prefill", lambda *args: pytest.fail("unexpected prefill"))
+    with pytest.raises(ValueError):
+        measure_lookup_costs(target, [3] * prompt_len, repeats=1)
+
+
 @pytest.mark.parametrize("prompt,repeats,seed", [
     ([], 1, 0), ([1] * 1024, 1, 0), ([-1], 1, 0), ([True], 1, 0), ([3], 0, 0), ([3], 1, -1),
 ])
