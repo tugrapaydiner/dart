@@ -14,7 +14,6 @@ from dart.verification.tree_verify import DraftTree
 
 _MAX_ROOTS = 15
 _ROOT_WIDTHS = {f"roots{n}": n for n in (2, 4, 8, _MAX_ROOTS)}
-_COPY_WIDTHS = {"copy2": 2, "copy4": 4, "copy8": 8}
 _ROW_KEYS = {str(rows): rows for rows in range(17)}
 
 
@@ -152,13 +151,16 @@ class _History:
             offers["pair"] = pair
         return context, offers
 
-    def offer_shapes(self, max_tokens):
+    def offer_shapes(self, max_tokens, copy_widths):
         if self.context[0]:
             for name, branches in self.copies.items():
                 if name == "copy":
-                    for label, width in _COPY_WIDTHS.items():
-                        path = branches[0][:min(width, max_tokens)]
-                        yield label, len(path), len(path), (path,)
+                    path = branches[0]
+                    limit = min(len(path), max_tokens)
+                    for width in copy_widths:
+                        if width > limit:
+                            break
+                        yield name, width, width, (path[:width],)
                     continue
                 paths = tuple(dict.fromkeys(path[:max_tokens] for path in branches))
                 depth = max(map(len, paths))
@@ -205,8 +207,6 @@ class _History:
             prior = (hits + 0.5) / trials
             yield (hits + prior) / trials
             return
-        if name in _COPY_WIDTHS:
-            name = "copy"  # Shorter offers follow the same first branch.
         survival = 1.0
         for step in range(1, depth + 1):
             hits, seen = self.survival.get((None, name, step), (0, 0))
@@ -256,6 +256,7 @@ class AdaptiveLookupDrafter:
             raw["block_outcomes"] = block_outcomes
         tables = lookup_cost_tables(raw)
         self._block = tables["block_costs"]
+        self._copy_widths = tuple(width for width in range(1, 9) if width + 1 in self._block)
         for rows, curve in tables.get("block_outcomes", {}).items():
             if any(value != curve[0] for value in curve.values()):
                 self._block[rows] = tuple(curve[i] for i in range(rows))
@@ -293,7 +294,7 @@ class AdaptiveLookupDrafter:
 
         best = (self._block[1], 1)
         choice = ()
-        for name, depth, nodes, paths in history.offer_shapes(max_tokens):
+        for name, depth, nodes, paths in history.offer_shapes(max_tokens, self._copy_widths):
             if nodes > max_nodes or (nodes != depth and not allow_tree):
                 continue
             cost = (self._block if nodes == depth else self._tree).get(nodes + 1)

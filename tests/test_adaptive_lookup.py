@@ -134,8 +134,8 @@ def test_copy_feedback_starts_one_record_for_the_first_branch():
     for token in [1, 8, 4, 1, 7, 3, 1, 8, 4, 1, 7, 3] * 3:
         history.append(token)
         if history.context[0]:
-            names = {name for name, *_ in history.offer_shapes(8)}
-            expected = int("copy8" in names) + int("pair" in names)
+            names = {name for name, *_ in history.offer_shapes(8, range(1, 9))}
+            expected = int("copy" in names) + int("pair" in names)
             assert sum(depth == 1 for _, _, depth, _ in history.pending) == expected
             counts.add(expected)
     assert counts == {1, 2}
@@ -158,7 +158,7 @@ def test_copy_feedback_matches_the_observed_paths():
                     hits[key] += any(p[:depth] == observed for p in live)
         history.append(token)
         if history.context[0]:
-            for name, depth, _, paths in history.offer_shapes(8):
+            for name, depth, _, _ in history.offer_shapes(8, range(1, 9)):
                 survival = gain = 1.0
                 for step in range(1, depth + 1):
                     total, here = (None, name, step), (history.context, name, step)
@@ -166,9 +166,16 @@ def test_copy_feedback_matches_the_observed_paths():
                     survival *= (hits[here] + prior) / (trials[here] + 1)
                     gain += survival
                 assert history.expected_advance(name, depth) == gain
-                offered.append((end, history.context, name, paths))
                 checked.add(name)
-    assert checked == {"copy2", "copy4", "copy8", "pair"}
+            offered.extend((end, history.context, name, paths) for name, paths in history.copies.items())
+    assert checked == {"copy", "pair"}
+
+
+def test_measured_copy_lengths_stop_at_the_first_eos():
+    history = [3, 5, 6, 7, 0, 8, 3]
+    drafter = AdaptiveLookupDrafter({1: 2, 4: 0.5, 6: 0.1}, eos_token_ids={0})
+    assert drafter.propose(history, 8) == [5, 6, 7]
+    assert drafter.propose(history, 2) == []
 
 
 def test_distinct_lookup_windows_keep_recent_paths_and_partial_tails():
@@ -341,3 +348,20 @@ def test_uniform_block_outcome_prices_match_scalar_choices_at_each_budget():
     for end in range(1, len(tokens) + 1):
         for budget in (1, 2, 4, 8):
             assert measured.propose(tokens[:end], budget) == scalar.propose(tokens[:end], budget)
+
+
+@pytest.mark.parametrize("width", [1, 3, 5, 6, 7])
+@pytest.mark.parametrize("outcomes", [False, True])
+def test_prices_intermediate_copy_lengths(width, outcomes):
+    rows = width + 1  # One row is the pending token.
+    if outcomes:
+        grid = {rows: {hits: 0.5 + hits / 16 for hits in range(rows)}}
+        drafter = AdaptiveLookupDrafter({1: 2}, block_outcomes=grid)
+    else:
+        drafter = AdaptiveLookupDrafter({1: 2, rows: 0.5})
+    path = list(range(10, 18))
+    history = [3, *path, 3]
+    assert drafter.propose(history, 8) == path[:width]
+    assert drafter.propose_tree(history, 8) == DraftTree.chain(path[:width])
+    assert drafter.propose(history, width - 1) == []
+    assert drafter.propose_tree(history, 8, max_nodes=width - 1) == DraftTree.chain([])
