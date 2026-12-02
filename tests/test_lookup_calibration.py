@@ -416,3 +416,104 @@ def test_block_calibration_depth_requires_outcome_sweep(inputs, capsys):
         cli.main([*args, "--max-block-drafts", "4"])
     assert error.value.code == 2 and not loaded and not out.exists()
     assert "requires --block-outcomes" in capsys.readouterr().err
+
+
+def test_selected_block_lengths_measure_only_requested_shapes(monkeypatch):
+    from benchmarks import lookup_calibration as calib
+
+    target = build_tiny_target()
+    target.model.lm_head.weight.detach().zero_()
+    target.eos_token_ids = frozenset({2})
+    order = []
+    starts = []
+    prefill = target.prefill
+    verify = calib.verify_tree_greedy
+
+    def start(prompt):
+        starts.append(prompt)
+        return prefill(prompt)
+
+    def observe(target, state, pending, tree, **kwargs):
+        assert state.seq_len == 2
+        result = verify(target, state, pending, tree, **kwargs)
+        order.append((len(tree), result.n_draft_accepted))
+        return result
+
+    monkeypatch.setattr(target, "prefill", start)
+    monkeypatch.setattr(calib, "verify_tree_greedy", observe)
+    costs = calib.measure_block_outcomes(target, [1, 3], draft_lengths=(5, 2, 5), repeats=2)
+    cells = {(width, hits) for width in (0, 2, 5) for hits in range(width + 1)}
+    assert starts == [[1, 3]] and Counter(order) == {cell: 3 for cell in cells}
+    assert order[-len(cells):] == order[len(cells):2 * len(cells)][::-1]
+    assert {(rows - 1, hits) for rows, row in costs.items() for hits in row} == cells
+
+
+def test_selected_block_lengths_preserve_full_sweep_order(monkeypatch):
+    from benchmarks import lookup_calibration as calib
+
+    target = build_tiny_target()
+    target.model.lm_head.weight.detach().zero_()
+    target.eos_token_ids = frozenset()
+    verify = calib.verify_tree_greedy
+    seen = []
+
+    def observe(target, state, pending, tree, **kwargs):
+        seen.append(tuple(tree.tokens))
+        return verify(target, state, pending, tree, **kwargs)
+
+    monkeypatch.setattr(calib, "verify_tree_greedy", observe)
+    calib.measure_block_outcomes(target, [1], max_drafts=3, repeats=1, seed=23)
+    expected = seen.copy()
+    seen.clear()
+    calib.measure_block_outcomes(target, [1], draft_lengths=[2, 1, 0, 3, 1], repeats=1, seed=23)
+    assert seen == expected
+
+
+def test_selected_block_lengths_use_the_requested_context(monkeypatch):
+    from benchmarks.lookup_calibration import measure_block_outcomes
+
+    target = build_tiny_target()
+    target.model.config.max_position_embeddings = 4
+    target.model.lm_head.weight.detach().zero_()
+    target.eos_token_ids = frozenset(range(1, target.model.config.vocab_size))
+    assert set(measure_block_outcomes(target, [0] * 3, draft_lengths=[0], repeats=1)) == {1}
+    monkeypatch.setattr(target, "prefill", lambda *args: pytest.fail("unexpected prefill"))
+    with pytest.raises(ValueError, match="3 free context positions"):
+        measure_block_outcomes(target, [0] * 2, draft_lengths=[2])
+
+
+@pytest.mark.parametrize("lengths", [[], 2, "12", bytes([1, 2]), [True], [2.5], [-1], [2, 16]])
+def test_selected_block_lengths_validate_before_prefill(monkeypatch, lengths):
+    from benchmarks.lookup_calibration import measure_block_outcomes
+
+    target = build_tiny_target()
+    monkeypatch.setattr(target, "prefill", lambda *args: pytest.fail("unexpected prefill"))
+    with pytest.raises(ValueError, match="draft_lengths"):
+        measure_block_outcomes(target, [0], draft_lengths=lengths)
+
+
+def test_selected_block_lengths_reject_two_depth_options():
+    from benchmarks.lookup_calibration import measure_block_outcomes
+
+    with pytest.raises(ValueError, match="max_drafts"):
+        measure_block_outcomes(build_tiny_target(), [0], max_drafts=3, draft_lengths=[2])
+
+
+def test_selected_block_lengths_command_writes_usable_prices(inputs, monkeypatch, capsys):
+    args, output, loaded = inputs
+    monkeypatch.setattr(TargetModel, "_collect_eos_ids", lambda self: frozenset())
+    assert cli.main([*args, "--block-outcomes", "--block-draft-lengths", "15", "4", "8", "15", "--repeats", "1"]) == 0
+    preset = supra_config(args[2], policy="adaptive_lookup", lookup_costs=json.loads(output.read_text()))
+    curves = preset["lanes"]["adaptive_lookup"]["block_outcomes"]
+    assert len(loaded) == 1 and preset["decode"]["draft_len"] == 15
+    assert set(curves) == {1, 5, 9, 16}
+    assert all(set(curve) == set(range(rows)) and min(curve.values()) > 0 for rows, curve in curves.items())
+    assert "Measured 31 block outcomes" in capsys.readouterr().out
+
+
+def test_selected_block_lengths_command_requires_outcomes(inputs, capsys):
+    args, output, loaded = inputs
+    with pytest.raises(SystemExit) as error:
+        cli.main([*args, "--block-draft-lengths", "2", "4"])
+    assert error.value.code == 2 and not loaded and not output.exists()
+    assert "requires --block-outcomes" in capsys.readouterr().err

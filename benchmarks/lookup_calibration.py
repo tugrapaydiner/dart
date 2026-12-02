@@ -121,27 +121,48 @@ def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repe
     return lookup_cost_tables(costs)
 
 
+def _block_lengths(max_drafts: int | None, draft_lengths: Sequence[int] | None) -> Sequence[int]:
+    if draft_lengths is None:
+        limit = 8 if max_drafts is None else max_drafts
+        if type(limit) is not int or not 0 <= limit <= 15:
+            raise ValueError("max_drafts must be an integer from 0 to 15")
+        return range(limit + 1)
+    if max_drafts is not None:
+        raise ValueError("choose either max_drafts or draft_lengths")
+    if (not isinstance(draft_lengths, Sequence) or isinstance(draft_lengths, (str, bytes, bytearray))
+            or not draft_lengths or any(type(n) is not int or not 0 <= n <= 15 for n in draft_lengths)):
+        raise ValueError("draft_lengths must be a nonempty sequence of integers from 0 to 15")
+    return sorted({0, *draft_lengths})  # Lookup always needs a greedy price.
+
+
 @torch.inference_mode()
-def measure_block_outcomes(target: TargetModel, prompt_ids: Sequence[int], *, repeats: int = 3,
-                           seed: int = 17, max_drafts: int = 8) -> dict[int, dict[int, float]]:
-    """Measure verifier milliseconds at each width and accepted depth through max_drafts (0–15)."""
+def measure_block_outcomes(
+    target: TargetModel, prompt_ids: Sequence[int], *, repeats: int = 3, seed: int = 17,
+    max_drafts: int | None = None, draft_lengths: Sequence[int] | None = None,
+) -> dict[int, dict[int, float]]:
+    """Measure every accepted depth for each selected draft length, including greedy.
+
+    The default sweep covers zero through eight drafts. Supply max_drafts to change
+    that range or draft_lengths to choose individual lengths from zero to fifteen.
+    """
     _validate_options(repeats, seed, None)
-    if type(max_drafts) is not int or not 0 <= max_drafts <= 15:
-        raise ValueError("max_drafts must be an integer from 0 to 15")
+    lengths = _block_lengths(max_drafts, draft_lengths)
+    longest = lengths[-1]
     state, pending, reference, eligible = _prepare_prefix(
-        target, prompt_ids, max_drafts, minimum_tokens=2 if max_drafts else 1, max_block_rows=max_drafts + 1,
+        target, prompt_ids, longest, minimum_tokens=2 if longest else 1, max_block_rows=longest + 1,
     )
     rng = Random(seed)
-    distractors = rng.sample(eligible, 2) if max_drafts else ()
+    distractors = rng.sample(eligible, 2) if longest else ()
     arms = []
-    for hits in range(max_drafts + 1):
+    for hits in range(longest + 1):
         path = reference[:hits]
-        if hits < max_drafts:
+        if hits < longest:
             first, second = distractors
             wrong = second if first == reference[hits] else first
-            path.extend([wrong] * (max_drafts - hits))
-        for depth in range(hits, max_drafts + 1):
-            arms.append(("block_outcomes", DraftTree.chain(path[:depth]), hits, reference[:hits + 1]))
+            path.extend([wrong] * (longest - hits))
+        for depth in lengths:
+            if depth >= hits:
+                arms.append(("block_outcomes", DraftTree.chain(path[:depth]), hits, reference[:hits + 1]))
     costs = {}
     for (_, rows, hits), ms in _measure(target, state, pending, arms, repeats, rng, paired=True).items():
         costs.setdefault(rows, {})[hits] = ms
@@ -155,6 +176,9 @@ def run(args) -> int:
     _validate_options(args.repeats, args.seed, args.block_accepts)
     block_outcomes = getattr(args, "block_outcomes", False)
     max_drafts = getattr(args, "max_block_drafts", None)
+    draft_lengths = getattr(args, "block_draft_lengths", None)
+    if draft_lengths is not None and not block_outcomes:
+        raise ValueError("--block-draft-lengths requires --block-outcomes")
     if max_drafts is not None and not block_outcomes:
         raise ValueError("--max-block-drafts requires --block-outcomes")
     if block_outcomes and (args.outcome != "reject" or args.block_accepts is not None):
@@ -170,7 +194,7 @@ def run(args) -> int:
         start = perf_counter()
         if block_outcomes:
             surface = measure_block_outcomes(engine.target, prompt_ids, repeats=args.repeats, seed=args.seed,
-                                             max_drafts=8 if max_drafts is None else max_drafts)
+                                             max_drafts=max_drafts, draft_lengths=draft_lengths)
             costs = {"block_outcomes": surface}
             count = sum(map(len, surface.values()))
             description = "1 block outcome" if count == 1 else f"{count} block outcomes"

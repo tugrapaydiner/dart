@@ -41,8 +41,11 @@ def _parser() -> argparse.ArgumentParser:
     calibrate.add_argument("--out", required=True, help="new JSON file for measured verifier costs")
     calibrate.add_argument("--block-outcomes", action="store_true",
                            help="measure block timings by row count and accepted draft length")
-    calibrate.add_argument("--max-block-drafts", type=int, choices=range(16), metavar="N",
-                           help="measure through N draft tokens with --block-outcomes, 0-15 (default: 8)")
+    lengths = calibrate.add_mutually_exclusive_group()
+    lengths.add_argument("--max-block-drafts", type=int, choices=range(16), metavar="N",
+                         help="measure through N draft tokens with --block-outcomes, 0-15 (default: 8)")
+    lengths.add_argument("--block-draft-lengths", type=int, choices=range(16), nargs="+", metavar="N",
+                         help="measure greedy and these draft lengths with --block-outcomes (0-15)")
     calibrate.add_argument("--repeats", type=int, default=3, help="measured passes after one warm-up, 1-100 (default: 3)")
     calibrate.add_argument("--seed", type=int, default=17, help="seed for draft IDs and shape order (default: 17)")
     calibrate.add_argument("--outcome", choices=("reject", "accept-first", "accept-last"), default="reject",
