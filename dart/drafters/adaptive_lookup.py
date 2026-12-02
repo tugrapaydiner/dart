@@ -287,6 +287,9 @@ class AdaptiveLookupDrafter:
             return ()
         if not committed or max_tokens <= 0 or max_nodes == 0:
             return ()
+        copy_fits = self._copy_widths and self._copy_widths[0] <= min(max_tokens, max_nodes)
+        if not copy_fits and (not allow_tree or not any(rows <= max_nodes + 1 for rows in self._tree)):
+            return ()  # A later round can index the confirmed prefix if its budget grows.
         history = getattr(self._request, "history", None)
         if history is None or history.eos != eos or committed[:len(history.tokens)] != history.tokens:
             history = _History(eos)

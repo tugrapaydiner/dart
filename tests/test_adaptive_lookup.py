@@ -22,6 +22,44 @@ def test_rejects_invalid_costs(blocks, trees):
         AdaptiveLookupDrafter(blocks, trees)
 
 
+@pytest.mark.parametrize("blocks, trees, verifier, depth, nodes", [
+    ({1: 2}, {}, "block", 8, 15),
+    ({1: 2}, {}, "tree", 8, 15),
+    ({1: 2}, {3: 1}, "block", 8, 15),
+    ({1: 2, 5: 1}, {}, "block", 3, 15),
+    ({1: 2, 5: 1}, {4: 1}, "tree", 8, 2),
+    ({1: 2, 16: 1}, {}, "tree", 15, 15),
+])
+def test_unpriced_lookup_skips_history(monkeypatch, blocks, trees, verifier, depth, nodes):
+    drafter = AdaptiveLookupDrafter(blocks, trees)
+    tokens = [1, 2, 3, 1]
+
+    def unexpected_append(self, token):
+        pytest.fail("indexed a token with no usable draft price")
+
+    monkeypatch.setattr(_History, "append", unexpected_append)
+    if verifier == "block":
+        assert drafter.propose(tokens, depth) == []
+    else:
+        assert drafter.propose_tree(tokens, depth, max_nodes=nodes) == DraftTree.chain([])
+
+
+def test_unpriced_lookup_resumes_from_confirmed_tokens():
+    drafter = AdaptiveLookupDrafter(block_outcomes={1: {0: 2}, 4: dict.fromkeys(range(4), 1)})
+    tokens = [3, 5, 6, 7, 3]
+    drafter.after_prefill()
+    try:
+        assert drafter.propose(tokens, 2) == []
+        assert drafter.propose(tokens, 3) == [5, 6, 7]
+        assert drafter.propose_tree(tokens + [5, 6], 3, max_nodes=2) == DraftTree.chain([])
+        assert drafter._request.history.tokens == tokens
+        extended = tokens + [5, 6, 7, 3]
+        assert drafter.propose_tree(extended, 3, max_nodes=3) == DraftTree.chain([5, 6, 7])
+        assert drafter._request.history.tokens == extended
+    finally:
+        drafter.finish_request()
+
+
 def test_frequent_roots_respect_prices_and_node_budget():
     costs = {3: 0.5, 4: 0.4}
     drafter = AdaptiveLookupDrafter({1: 2}, costs)
@@ -383,7 +421,7 @@ def test_copy_survival_reads_each_priced_step_once(outcomes):
             return super().get(key, default)
 
     drafter.after_prefill()
-    drafter.propose(tokens[:1], 1)
+    drafter.propose(tokens[:1], 2)
     history = drafter._request.history
     history.survival = Feedback(history.survival.default_factory, history.survival)
     assert drafter.propose_tree(tokens, 8, max_nodes=5) == DraftTree.chain(path[:5])
