@@ -23,6 +23,21 @@ from dart.verification.tree_verify import DraftTree
 _RECENT_WINDOW = 32
 
 
+def _shared_prefix(history, start, branches, limit):
+    longest = 0
+    for branch in branches:
+        end = min(len(branch), limit)
+        if end <= longest:
+            continue
+        i = 0
+        while i < end and int(history[start + i]) == int(branch[i]):
+            i += 1
+        if i == limit:
+            return i
+        longest = max(longest, i)
+    return longest
+
+
 def _recent_first_index(committed: list[int], start: int, end: int) -> Callable[[int, int, int], int]:
     split = end - _RECENT_WINDOW
     recent = committed[end - 1:split - 1:-1]
@@ -74,10 +89,10 @@ class NGramDrafter:
         self.max_scan = max_scan
 
     def _continuations(
-        self, committed: list[int], max_tokens: int, limit: int, eos_token_ids: Collection[int] = ()
+        self, committed: list[int], max_tokens: int, limit: int, eos_token_ids: Collection[int] = (),
+        max_nodes: int | None = None,
     ) -> Iterator[list[int]]:
-        """Up to ``limit`` distinct continuations of the current suffix,
-        longest n-gram first, most recent occurrence first within an n."""
+        """Distinct continuations of the longest matching suffix, most recent first."""
         if max_tokens <= 0:
             return
         seq_len = len(committed)
@@ -98,6 +113,7 @@ class NGramDrafter:
         except ValueError:
             return
         found: list[list[int]] = []
+        room = max_nodes if max_nodes is not None and max_nodes < limit * max_tokens else None
         longest = min(self.max_ngram, window_size - first)
         for n in range(longest, self.min_ngram - 1, -1):
             pattern = committed[seq_len - n :]
@@ -105,17 +121,30 @@ class NGramDrafter:
             while True:
                 start = seq_len - n - 1 - offset
                 if committed[start : start + n] == pattern:
-                    cont = committed[start + n : start + n + max_tokens]
-                    if eos_token_ids:
-                        for i, token in enumerate(cont):
+                    begin = start + n
+                    size = max_tokens
+                    if room is not None and size > room:
+                        extra = min(size, seq_len - begin) - room
+                        if extra > 0:
+                            size = room + _shared_prefix(committed, begin, found, extra)  # Shared nodes already fit.
+                    path = committed[begin:begin + size]
+                    duplicate = path in found
+                    if not duplicate and eos_token_ids:
+                        for i, token in enumerate(path):
                             if int(token) in eos_token_ids:
-                                cont = cont[:i + 1]  # Keep EOS as the last candidate.
+                                if i + 1 < len(path):
+                                    path = path[:i + 1]
+                                    duplicate = path in found
                                 break
-                    if cont and cont not in found:
-                        found.append(cont)
-                        yield cont
-                        if len(found) >= limit:
+                    if not duplicate:
+                        yield path
+                        if len(found) + 1 == limit:
                             return
+                        if room is not None:
+                            room -= len(path)
+                            if found:
+                                room += _shared_prefix(path, 0, found, len(path))
+                        found.append(path)
                 if offset + 1 >= stop:
                     break
                 try:
@@ -132,7 +161,7 @@ class NGramDrafter:
         self, committed: list[int], max_tokens: int, *, max_nodes: int | None = None,
         eos_token_ids: Collection[int] = (),
     ) -> DraftTree:
-        branches = self._continuations(committed, max_tokens, self.tree_width, eos_token_ids)
+        branches = self._continuations(committed, max_tokens, self.tree_width, eos_token_ids, max_nodes)
         return DraftTree.from_branches(branches, max_nodes=max_nodes)
 
     def observe(self, result: VerifyResult) -> None:

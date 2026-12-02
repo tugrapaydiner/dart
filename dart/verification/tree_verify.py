@@ -144,10 +144,11 @@ class DraftTree:
         for branch in branches:
             p = -1
             for tok in branch:
-                key = (p, int(tok))
+                token = int(tok)
+                key = (p, token)
                 idx = seen.get(key)
                 if idx is None:
-                    tokens.append(int(tok))
+                    tokens.append(token)
                     parent.append(p)
                     if len(tokens) == max_nodes:
                         return cls(tokens, parent)

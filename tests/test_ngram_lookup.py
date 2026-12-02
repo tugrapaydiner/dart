@@ -135,8 +135,10 @@ def test_bounded_lookup_stops_searching_older_matches():
 
     class History(list):
         def __getitem__(self, key):
-            if isinstance(key, slice) and key.start is not None and key.stop == key.start + 8:
-                reads.append(key.start)
+            if isinstance(key, slice) and key.start is not None and key.stop is not None:
+                size = key.stop - key.start
+                if size in (7, 8):
+                    reads.append((key.start, size))
             return super().__getitem__(key)
 
     sequence = History()
@@ -146,7 +148,41 @@ def test_bounded_lookup_stops_searching_older_matches():
     sequence.extend(suffix)
     drafter = NGramDrafter(tree_width=32)
     assert len(drafter.propose_tree(sequence, 8, max_nodes=15)) == 15
-    assert reads == [len(sequence) - 12, len(sequence) - 24]
+    assert reads == [(len(sequence) - 12, 8), (len(sequence) - 24, 7)]
+
+
+@pytest.mark.parametrize("cap", [2, 5, 6])
+def test_lookup_stops_at_last_retained_candidate(cap):
+    reads = []
+
+    class Candidate(int):
+        def __int__(self):
+            value = super().__int__()
+            reads.append(value)
+            return value
+
+    first = [10, 11, 12, 13]
+    second = [10, 20, 21, 22]
+    key = [1, 2]
+    history = key + list(map(Candidate, second)) + key + list(map(Candidate, first)) + key
+    tree = NGramDrafter(max_ngram=2).propose_tree(history, 4, max_nodes=cap, eos_token_ids={99})
+    expected = DraftTree.from_branches([first, second], max_nodes=cap)
+    assert tree == expected
+    assert set(reads) == set(expected.tokens)
+
+
+def test_packs_each_retained_candidate_id_once():
+    calls = []
+
+    class Token(int):
+        def __int__(self):
+            value = super().__int__()
+            calls.append(value)
+            return value
+
+    branches = [map(Token, row) for row in ([3, 4, 5], [3, 4, 6, 7])]
+    assert DraftTree.from_branches(branches, max_nodes=4) == DraftTree([3, 4, 5, 6], [-1, 0, 1, 1])
+    assert calls == [3, 4, 5, 3, 4, 6]
 
 
 @pytest.mark.parametrize("cap", [-1, True, 1.5])
