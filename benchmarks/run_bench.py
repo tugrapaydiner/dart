@@ -319,6 +319,8 @@ def main() -> None:
         name, separator, path = item.partition("=")
         if not separator or not path or not re.fullmatch(r"[a-z][a-z0-9_]*", name) or name in compact_checkpoints:
             ap.error("compact checkpoints need unique NAME=PATH pairs with lowercase names")
+        if args.headroom and name == "perfect_draft":
+            ap.error("perfect_draft is reserved for --headroom")
         compact_checkpoints[name] = path
     if compact_checkpoints and args.draft_len < 1:
         ap.error("compact drafting requires --draft-len >= 1")
@@ -405,15 +407,22 @@ def main() -> None:
         methods = {"hf_greedy": build_hf_method(target, args.max_new, record_hidden=False), "target_greedy": build_target_method(target, args.max_new)}
         methods.update({name: (lambda prompt, e=engine: e.generate(prompt, cfg)) for name, engine in engines.items()})
         methods = {name: with_hidden_recording(target, feature_methods.get(name, False), method) for name, method in methods.items()}
-        timings = measure_methods(methods, prompts, target.device, warmup=args.warmup, repeats=args.repeats, seed=args.seed)
-        profile = profile_methods(methods, prompts, target, engines) if args.profile else None
         headroom = None
         if args.headroom:
             with hidden_recording(target, False):
                 headroom = measure_headroom(
-                    {name: methods[name] for name in BASELINES}, prompts, target, cfg,
+                    methods, prompts, target, cfg,
                     warmup=args.warmup, repeats=args.repeats, seed=args.seed,
                 )
+            paired = headroom["timing"]
+            timings = {
+                **paired,
+                "samples": [row for row in paired["samples"] if row["method"] in methods],
+                "summary": {name: paired["summary"][name] for name in methods},
+            }
+        else:
+            timings = measure_methods(methods, prompts, target.device, warmup=args.warmup, repeats=args.repeats, seed=args.seed)
+        profile = profile_methods(methods, prompts, target, engines) if args.profile else None
 
     hf = timings["summary"]["hf_greedy"]
     fastest = min(BASELINES, key=lambda name: timings["summary"][name]["mean_ms"])

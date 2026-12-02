@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from contextlib import ExitStack
 
 import numpy as np
@@ -32,16 +33,23 @@ class PrecomputedDrafter:
 
 
 def draft_budget(samples: list[dict], proposal_rounds: list[int], seed: int = 17) -> dict:
+    counts = defaultdict(Counter)
+    for row in samples:
+        counts[row["method"]][row["repeat"], row.get("prompt_index")] += 1
+    expected = counts.get("perfect_draft")
+    if not expected or not set(BASELINES).issubset(counts) or any(group != expected for group in counts.values()):
+        raise ValueError("headroom needs paired samples for every control and the perfect draft")
+    controls = (*BASELINES, *sorted(counts.keys() - {*BASELINES, "perfect_draft"}))
     repeats = sorted({row["repeat"] for row in samples})
     means = {
         name: np.array([
             np.mean([row["latency_ms"] for row in samples if row["method"] == name and row["repeat"] == repeat])
             for repeat in repeats
-        ]) for name in (*BASELINES, "perfect_draft")
+        ]) for name in (*controls, "perfect_draft")
     }
-    fastest = min(BASELINES, key=lambda name: means[name].mean())
+    fastest = min(controls, key=lambda name: means[name].mean())
     indices = np.random.default_rng(seed).integers(0, len(repeats), size=(2_000, len(repeats)))
-    baseline = np.min([means[name][indices].mean(axis=1) for name in BASELINES], axis=0)
+    baseline = np.min([means[name][indices].mean(axis=1) for name in controls], axis=0)
     perfect = means["perfect_draft"][indices].mean(axis=1)
     extra_ms = float(means[fastest].mean() - means["perfect_draft"].mean())
     rounds = float(np.mean(proposal_rounds))
@@ -62,8 +70,10 @@ def measure_headroom(
     baselines: dict[str, Method], prompts: list[list[int]], target: TargetModel,
     config: DecodeConfig, warmup: int = 2, repeats: int = 10, seed: int = 17,
 ) -> dict:
-    if set(baselines) != set(BASELINES) or config.mode != "exact" or config.draft_len < 1:
-        raise ValueError("headroom needs three target-only baselines, exact mode, and draft_len >= 1")
+    if "perfect_draft" in baselines:
+        raise ValueError("perfect_draft is reserved for the headroom diagnostic")
+    if not set(BASELINES).issubset(baselines) or config.mode != "exact" or config.draft_len < 1:
+        raise ValueError("headroom needs the three target-only baselines, exact mode, and draft_len >= 1")
     continuations = [list(tokens(baselines["hf_greedy"](prompt))) for prompt in prompts]
     with ExitStack() as stack:
         engines = {
