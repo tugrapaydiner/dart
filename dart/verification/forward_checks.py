@@ -65,11 +65,15 @@ class _Snapshot:
     hidden: tuple[torch.Tensor | None, torch.Tensor | None] | None
 
 
-def _copy_cache(cache):
-    pairs = _cache_pairs(cache)
+def _cache_views(cache):
+    pairs = _cache_pairs(cache, read_only=True)
     if not pairs:
         raise ValueError("forward checks require a populated KV cache")
-    return tuple(tuple(tensor.detach().clone() for tensor in pair) for pair in pairs)
+    return tuple(pairs)
+
+
+def _copy_cache(cache):
+    return tuple(tuple(tensor.detach().clone() for tensor in pair) for pair in _cache_views(cache))
 
 
 def _snapshot(logits, cache, length, prefill_logits, hidden):
@@ -219,6 +223,14 @@ def _candidate_prefill(target, prefix, recording):
     return state, logits.detach().clone(), hidden.detach().clone() if isinstance(hidden, torch.Tensor) else None
 
 
+def _check_block(target, prefix, tokens, references, *, recording, atol, rtol):
+    state, prefill_logits, prefill_hidden = _candidate_prefill(target, prefix, recording)
+    logits = target.forward_block(state, list(tokens))
+    hidden = (prefill_hidden, getattr(target, "last_hidden_block", None)) if recording else None
+    block = _Snapshot(logits, _cache_views(state.cache), state.seq_len, prefill_logits, hidden)
+    return tuple(_compare(block, ref, atol=atol, rtol=rtol) for ref in references)
+
+
 def _validate(target, reference, prefix, tokens):
     for values in (prefix, tokens):
         if (not isinstance(values, Sequence) or isinstance(values, (str, bytes)) or not values
@@ -277,12 +289,9 @@ def check_forward_paths(target, reference_model, prefix: Sequence[int], tokens: 
     incremental = _cached_reference(reference_model, prefix, tokens, reference_prefill_length, hidden_options)
     reference_check = _compare(incremental, full, atol=atol, rtol=rtol)
     try:
-        state, prefill_logits, prefill_hidden = _candidate_prefill(target, prefix, recording)
-        logits = target.forward_block(state, list(tokens))
-        hidden = (prefill_hidden, getattr(target, "last_hidden_block", None)) if recording else None
-        candidate = _snapshot(logits, state.cache, state.seq_len, prefill_logits, hidden)
-        against_full = _compare(candidate, full, atol=atol, rtol=rtol)
-        against_incremental = _compare(candidate, incremental, atol=atol, rtol=rtol)
+        against_full, against_incremental = _check_block(
+            target, prefix, tokens, (full, incremental), recording=recording, atol=atol, rtol=rtol,
+        )
     except Exception as error:
         failure = ForwardComparison((CheckFailure("exception", detail=f"{type(error).__name__}: {error}"),))
         against_full = against_incremental = failure

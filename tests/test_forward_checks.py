@@ -378,6 +378,48 @@ def test_prefill_forward_check_owns_borrowed_score_rows(monkeypatch):
     assert check_forward_paths(target, reference, (3, 5, 7), (11, 13)).passed and not borrowed
 
 
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("damage", [False, True])
+def test_candidate_cache_views_during_forward_checks(monkeypatch, replay, damage):
+    import dart.verification.forward_checks as checks
+    from dart.verification.state_checks import _cache_pairs
+
+    base, reference = models()
+    target = CudaGraphTarget(base, capacity=16, max_block_tokens=4, replay=False) if replay else base
+    live, comparisons = {}, []
+    forward, compare = target.forward_block, checks._compare
+
+    def candidate(state, tokens):
+        scores = forward(state, tokens)
+        pairs = _cache_pairs(state.cache, read_only=True)
+        if damage:
+            pairs[-1][1][0, 0, -1, 0] = torch.inf
+        live.update(cache=state.cache, pairs=pairs, scores=scores)
+        return scores
+
+    def inspect(actual, expected, **kwargs):
+        if live:
+            shares_cache = all(a.data_ptr() == b.data_ptr()
+                               for row, original in zip(actual.cache, live["pairs"], strict=True)
+                               for a, b in zip(row, original, strict=True))
+            comparisons.append((shares_cache, actual.logits.data_ptr() == live["scores"].data_ptr()))
+        return compare(actual, expected, **kwargs)
+
+    try:
+        monkeypatch.setattr(target, "forward_block", candidate)
+        monkeypatch.setattr(checks, "_compare", inspect)
+        report = check_forward_paths(target, reference, (3, 5, 7), (11, 13))
+        assert report.incremental_full.passed
+        for check in (report.candidate_full, report.candidate_incremental):
+            assert [f.kind for f in check.failures] == (["cache_values"] if damage else [])
+        assert comparisons == [(True, True), (True, True)]
+        if replay:
+            assert not live["cache"]._buffer.exposed
+    finally:
+        if replay:
+            target.close()
+
+
 def test_snapshot_ownership_survives_reference_output_reuse(monkeypatch):
     target, reference = models()
     original, previous = reference.forward, []
