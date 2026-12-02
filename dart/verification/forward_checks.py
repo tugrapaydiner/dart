@@ -62,6 +62,7 @@ class _Snapshot:
     cache: tuple[tuple[torch.Tensor, torch.Tensor], ...]
     length: int
     prefill_logits: torch.Tensor
+    hidden: tuple[torch.Tensor | None, torch.Tensor | None] | None
 
 
 def _copy_cache(cache):
@@ -71,8 +72,8 @@ def _copy_cache(cache):
     return tuple(tuple(tensor.detach().clone() for tensor in pair) for pair in pairs)
 
 
-def _snapshot(logits, cache, length, prefill_logits):
-    return _Snapshot(logits.detach().clone(), _copy_cache(cache), length, prefill_logits)
+def _snapshot(logits, cache, length, prefill_logits, hidden):
+    return _Snapshot(logits.detach().clone(), _copy_cache(cache), length, prefill_logits, hidden)
 
 
 def _check_reference_output(output, rows, length, vocab):
@@ -86,14 +87,33 @@ def _check_reference_output(output, rows, length, vocab):
         raise ValueError("reference returned invalid cache shapes")
 
 
-def _cached_reference(model, prefix, tokens, prefill_length):
+def _store_reference_hidden(output, start, end, length, stored=None):
+    states = getattr(output, "hidden_states", None)
+    rows = states[-1] if isinstance(states, (tuple, list)) and states else None
+    if (not isinstance(rows, torch.Tensor) or rows.ndim != 3
+            or rows.shape[:2] != (1, end - start) or not rows.shape[-1]):
+        raise ValueError("reference returned an invalid hidden state shape")
+    if stored is None:
+        stored = rows.new_empty((length, rows.shape[-1]))
+    elif (rows.shape[-1], rows.dtype, rows.device) != (stored.shape[-1], stored.dtype, stored.device):
+        raise ValueError("reference changed hidden state width, dtype or device")
+    stored[start:end].copy_(rows[0])  # Later calls can reuse the reference buffer.
+    return stored
+
+
+def _hidden_parts(rows, prefix_length):
+    return (rows[:prefix_length], rows[prefix_length:]) if rows is not None else None
+
+
+def _cached_reference(model, prefix, tokens, prefill_length, hidden_options):
     start = len(prefix) if prefill_length is None else prefill_length
     stride = len(tokens) if prefill_length is None else 1
     ids = torch.tensor([prefix + tokens], dtype=torch.long, device=model.device)
     mask = torch.ones_like(ids)
     vocab = model.config.vocab_size
-    output = model(input_ids=ids[:, :start], attention_mask=mask[:, :start], use_cache=True)
+    output = model(input_ids=ids[:, :start], attention_mask=mask[:, :start], use_cache=True, **hidden_options)
     _check_reference_output(output, start, start, vocab)
+    hidden = _store_reference_hidden(output, 0, start, ids.shape[1]) if hidden_options else None
     score_format = output.logits.dtype, output.logits.device
     for pos in range(start, ids.shape[1], stride):
         if pos == len(prefix):
@@ -101,15 +121,19 @@ def _cached_reference(model, prefix, tokens, prefill_length):
         cache = output.past_key_values
         del output
         end = pos + stride
-        output = model(input_ids=ids[:, pos:end], attention_mask=mask[:, :end], past_key_values=cache, use_cache=True)
+        output = model(input_ids=ids[:, pos:end], attention_mask=mask[:, :end], past_key_values=cache,
+                       use_cache=True, **hidden_options)
         _check_reference_output(output, stride, end, vocab)
+        if hidden is not None:
+            _store_reference_hidden(output, pos, end, ids.shape[1], hidden)
         if prefill_length is not None and (output.logits.dtype, output.logits.device) != score_format:
             raise ValueError("reference changed logit dtype or device during tokenwise decoding")
         if pos == len(prefix):
             logits = output.logits.new_empty((len(tokens), vocab))
         if pos >= len(prefix):
             logits[pos - len(prefix):end - len(prefix)].copy_(output.logits[0])
-    return _Snapshot(logits, _copy_cache(output.past_key_values), ids.shape[1], prefill_logits)
+    return _Snapshot(logits, _copy_cache(output.past_key_values), ids.shape[1], prefill_logits,
+                     _hidden_parts(hidden, len(prefix)))
 
 
 def _same_bits(actual, expected):
@@ -154,26 +178,45 @@ def _compare_logits(actual, expected, *, atol, rtol, prefix=""):
     return failures, actual.dtype == expected.dtype and _same_bits(actual, expected)
 
 
+def _compare_hidden(actual, expected, *, atol, rtol):
+    if expected is None:
+        return []
+    failures = []
+    for kind, rows, wanted in zip(("prefill_hidden", "block_hidden"), actual, expected, strict=True):
+        if not isinstance(rows, torch.Tensor) or rows.shape != wanted.shape or rows.dtype != wanted.dtype:
+            failures.append(CheckFailure(kind, detail="hidden state shape or dtype differs"))
+            continue
+        matches = _finite_matches(rows.to(wanted.device), wanted, atol=atol, rtol=rtol)
+        if not matches.all():
+            index = int((~matches).flatten().byte().argmax())
+            row, component = divmod(index, wanted.shape[1])
+            failures.append(CheckFailure(kind, row, f"hidden component {component} differs"))
+    return failures
+
+
 def _compare(actual, expected, *, atol, rtol):
     failures, logits_bitwise = _compare_logits(actual.logits, expected.logits, atol=atol, rtol=rtol)
     prompt, _ = _compare_logits(actual.prefill_logits, expected.prefill_logits, atol=atol, rtol=rtol, prefix="prefill_")
     cache_failures, cache_bitwise = _compare_cache(actual.cache, actual.length, expected, atol=atol, rtol=rtol)
-    return ForwardComparison((*prompt, *failures, *cache_failures), logits_bitwise, cache_bitwise)
+    hidden = _compare_hidden(actual.hidden, expected.hidden, atol=atol, rtol=rtol)
+    return ForwardComparison((*prompt, *failures, *cache_failures, *hidden), logits_bitwise, cache_bitwise)
 
 
-def _compare_predictions(ids, prefill_logits, pairs, length, expected, *, atol, rtol):
+def _compare_predictions(ids, prefill_logits, pairs, length, hidden, expected, *, atol, rtol):
     prompt, _ = _compare_logits(prefill_logits, expected.prefill_logits, atol=atol, rtol=rtol, prefix="prefill_")
     failures, cache_bitwise = _compare_cache(pairs, length, expected, atol=atol, rtol=rtol)
     wanted = tuple(expected.logits.argmax(-1).tolist())
     if ids != wanted:
         first = next((i for i, (a, b) in enumerate(zip(ids, wanted)) if a != b), min(len(ids), len(wanted)))
         failures.append(CheckFailure("tokens", first, "compact next-token IDs differ"))
+    failures.extend(_compare_hidden(hidden, expected.hidden, atol=atol, rtol=rtol))
     return PredictionComparison((*prompt, *failures), cache_bitwise)
 
 
-def _candidate_prefill(target, prefix):
+def _candidate_prefill(target, prefix, recording):
     state, logits = target.prefill(list(prefix))
-    return state, logits.detach().clone()  # The next forward can reuse the score buffer.
+    hidden = getattr(target, "last_hidden_block", None) if recording else None
+    return state, logits.detach().clone(), hidden.detach().clone() if isinstance(hidden, torch.Tensor) else None
 
 
 def _validate(target, reference, prefix, tokens):
@@ -207,6 +250,7 @@ def check_forward_paths(target, reference_model, prefix: Sequence[int], tokens: 
     the remaining prefix and block one token at a time. The target uses its own
     prefill and block methods in both modes. Each pair checks the next-token logits
     and winning ID at the end of the supplied prefix and on every block row.
+    Targets recording hidden states also check every prompt and block hidden row.
     The logits_bitwise flag describes the block rows. Every comparison must pass.
     Targets with compact predictions enabled also check their IDs and KV from
     a fresh prefill against the same two references. Logit and cache dtypes
@@ -222,17 +266,21 @@ def check_forward_paths(target, reference_model, prefix: Sequence[int], tokens: 
                                                 or not 1 <= reference_prefill_length <= len(prefix)):
         raise InvalidCheckCase("reference_prefill_length must be an integer from 1 through the prefix length")
     length, width = len(prefix) + len(tokens), len(tokens)
-    output = _reference_forward(reference_model, (*prefix, *tokens))
+    recording = getattr(target, "record_hidden", False)
+    hidden_options = {"output_hidden_states": True} if recording else {}
+    output = _reference_forward(reference_model, (*prefix, *tokens), **hidden_options)
     _check_reference_output(output, length, length, reference_model.config.vocab_size)
+    hidden = _store_reference_hidden(output, 0, length, length) if recording else None
     full = _snapshot(output.logits[0, -width:], output.past_key_values, length,
-                     output.logits[0, -width - 1].detach().clone())
+                     output.logits[0, -width - 1].detach().clone(), _hidden_parts(hidden, len(prefix)))
     del output
-    incremental = _cached_reference(reference_model, prefix, tokens, reference_prefill_length)
+    incremental = _cached_reference(reference_model, prefix, tokens, reference_prefill_length, hidden_options)
     reference_check = _compare(incremental, full, atol=atol, rtol=rtol)
     try:
-        state, prefill_logits = _candidate_prefill(target, prefix)
+        state, prefill_logits, prefill_hidden = _candidate_prefill(target, prefix, recording)
         logits = target.forward_block(state, list(tokens))
-        candidate = _snapshot(logits, state.cache, state.seq_len, prefill_logits)
+        hidden = (prefill_hidden, getattr(target, "last_hidden_block", None)) if recording else None
+        candidate = _snapshot(logits, state.cache, state.seq_len, prefill_logits, hidden)
         against_full = _compare(candidate, full, atol=atol, rtol=rtol)
         against_incremental = _compare(candidate, incremental, atol=atol, rtol=rtol)
     except Exception as error:
@@ -241,11 +289,13 @@ def check_forward_paths(target, reference_model, prefix: Sequence[int], tokens: 
     predictions_full = predictions_incremental = None
     if getattr(target, "capture_predictions", False):
         try:
-            state, prefill_logits = _candidate_prefill(target, prefix)
+            state, prefill_logits, prefill_hidden = _candidate_prefill(target, prefix, recording)
             ids = _tokens(target.forward_predictions(state, list(tokens)))
             pairs = _cache_pairs(state.cache, read_only=True)
-            predictions_full = _compare_predictions(ids, prefill_logits, pairs, state.seq_len, full, atol=atol, rtol=rtol)
-            predictions_incremental = _compare_predictions(ids, prefill_logits, pairs, state.seq_len, incremental,
+            hidden = (prefill_hidden, getattr(target, "last_hidden_block", None)) if recording else None
+            predictions_full = _compare_predictions(ids, prefill_logits, pairs, state.seq_len, hidden, full,
+                                                   atol=atol, rtol=rtol)
+            predictions_incremental = _compare_predictions(ids, prefill_logits, pairs, state.seq_len, hidden, incremental,
                                                           atol=atol, rtol=rtol)
         except Exception as error:
             failure = PredictionComparison((CheckFailure("exception", detail=f"{type(error).__name__}: {error}"),))

@@ -143,6 +143,143 @@ def test_logit_dtype_difference_is_not_hidden_by_conversion(monkeypatch):
     assert not report.candidate_full.passed and not report.candidate_incremental.logits_bitwise
 
 
+@pytest.mark.parametrize("stage, kind", [("prefill", "prefill_hidden"), ("block", "block_hidden"),
+                                         ("compact", "block_hidden")])
+@pytest.mark.parametrize("fault", ["value", "dtype", "missing", "nonfinite"])
+def test_recorded_hidden_rows_detect_candidate_faults(monkeypatch, stage, kind, fault):
+    target, reference = models()
+    target.record_hidden = True
+    original_prefill, original_block = target.prefill, target.forward_block
+
+    def damage():
+        rows = target.last_hidden_block
+        if fault == "value":
+            rows[1, 3] += 1
+        elif fault == "nonfinite":
+            rows[1, 3] = float("inf")
+        else:
+            target.last_hidden_block = rows.half() if fault == "dtype" else None
+
+    def prefill(*args):
+        result = original_prefill(*args)
+        if stage == "prefill":
+            damage()
+        return result
+
+    def block(*args):
+        rows = original_block(*args)
+        if stage == "block":
+            damage()
+        return rows
+
+    def compact(*args):
+        ids = original_block(*args).argmax(-1).tolist()
+        if stage == "compact":
+            damage()
+        return ids
+
+    monkeypatch.setattr(target, "prefill", prefill)
+    monkeypatch.setattr(target, "forward_block", block)
+    monkeypatch.setattr(target, "capture_predictions", True, raising=False)
+    monkeypatch.setattr(target, "forward_predictions", compact, raising=False)
+    result = check_forward_paths(target, reference, [2, 3, 5, 7], [11, 13, 17], reference_prefill_length=2)
+    assert result.incremental_full.passed
+    for check, affected in ((result.candidate_full, stage != "compact"),
+                            (result.candidate_incremental, stage != "compact"),
+                            (result.predictions_full, stage != "block"),
+                            (result.predictions_incremental, stage != "block")):
+        if affected:
+            failure, = check.failures
+            assert failure.kind == kind
+            if fault in ("value", "nonfinite"):
+                assert failure.index == 1 and "component 3" in failure.detail
+        else:
+            assert check.passed
+
+
+@pytest.mark.parametrize("prefill_length", [None, 1, 3])
+def test_recorded_hidden_rows_survive_reused_storage(monkeypatch, prefill_length):
+    target, reference = models()
+    target.record_hidden = True
+    forward = reference.forward
+    scratch = torch.empty(1, 6, 16)
+    calls = []
+
+    def reuse(*args, **kwargs):
+        output = forward(*args, **kwargs)
+        if kwargs.get("output_hidden_states"):
+            rows = output.hidden_states[-1]
+            scratch.fill_(float("nan"))
+            shared = scratch[:, :rows.shape[1]]
+            shared.copy_(rows)
+            output.hidden_states = (shared,)
+            calls.append(rows.shape[1])
+        return output
+
+    monkeypatch.setattr(reference, "forward", reuse)
+    result = check_forward_paths(target, reference, [2, 3, 5], [7, 11, 13], reference_prefill_length=prefill_length)
+    assert result.passed
+    assert calls == ([6, 3, 3] if prefill_length is None else [6, prefill_length] + [1] * (6 - prefill_length))
+
+
+def test_recorded_hidden_rows_reveal_incremental_reference_error(monkeypatch):
+    target, reference = models()
+    target.record_hidden = True
+    forward = reference.forward
+
+    def wrong(*args, **kwargs):
+        output = forward(*args, **kwargs)
+        if kwargs.get("output_hidden_states") and kwargs["input_ids"].tolist() == [[3]]:
+            output.hidden_states[-1][0, 0, 4] += 1
+        return output
+
+    monkeypatch.setattr(reference, "forward", wrong)
+    result = check_forward_paths(target, reference, [2, 3, 5], [7, 11], reference_prefill_length=1)
+    assert result.candidate_full.passed
+    for check in (result.incremental_full, result.candidate_incremental):
+        failure, = check.failures
+        assert (failure.kind, failure.index) == ("prefill_hidden", 1)
+
+
+@pytest.mark.parametrize("fault", ["shape", "width", "dtype"])
+def test_recorded_hidden_reference_format_errors_propagate(monkeypatch, fault):
+    target, reference = models()
+    target.record_hidden = True
+    forward = reference.forward
+
+    def malformed(*args, **kwargs):
+        output = forward(*args, **kwargs)
+        if kwargs.get("output_hidden_states") and kwargs.get("past_key_values") is not None:
+            rows = output.hidden_states[-1]
+            if fault == "shape":
+                rows = rows[0]
+            else:
+                rows = rows[..., :-1] if fault == "width" else rows.double()
+            output.hidden_states = (rows,)
+        return output
+
+    monkeypatch.setattr(reference, "forward", malformed)
+    monkeypatch.setattr(target, "prefill", lambda *args: pytest.fail("candidate ran"))
+    with pytest.raises(ValueError, match="reference.*hidden state"):
+        check_forward_paths(target, reference, [2, 3, 5], [7, 11], reference_prefill_length=1)
+
+
+def test_recorded_hidden_prefill_survives_candidate_block_buffer_reuse(monkeypatch):
+    target, reference = models()
+    target.record_hidden = True
+    block = target.forward_block
+
+    def reuse(state, tokens):
+        saved = target.last_hidden_block
+        output = block(state, tokens)
+        saved.copy_(target.last_hidden_block)
+        target.last_hidden_block = saved
+        return output
+
+    monkeypatch.setattr(target, "forward_block", reuse)
+    assert check_forward_paths(target, reference, [2, 3, 5], [7, 11, 13]).passed
+
+
 @pytest.mark.parametrize(("fault", "kind"), [
     ("winner", "prefill_tokens"), ("value", "prefill_logits"), ("dtype", "prefill_logits"),
     ("nonfinite", "prefill_logits"), ("shape", "prefill_logits_shape"),
