@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from itertools import pairwise
@@ -15,6 +16,13 @@ from dart.verification.tree_verify import DraftTree
 _MAX_ROOTS = 15
 _ROOT_WIDTHS = {f"roots{n}": n for n in (2, 4, 8, _MAX_ROOTS)}
 _ROW_KEYS = {str(rows): rows for rows in range(17)}
+
+
+def _token_key(token):
+    try:
+        return operator.index(token)  # Integer tensors can hash by identity.
+    except TypeError:
+        return token
 
 
 def _row_count(key, minimum: int, maximum: int) -> int:
@@ -213,7 +221,9 @@ class _History:
     def append(self, token: int) -> None:
         self._copy_survival.clear()  # The new observation changes the copy odds.
         if type(token) is not int:
-            self._indexable = False  # Some scalar IDs compare by value and hash by identity.
+            token = _token_key(token)
+            if type(token) is not int:
+                self._indexable = False
         if not self.context[0] and self.roots:
             self.root_trials += 1
             try:
@@ -319,7 +329,7 @@ class AdaptiveLookupDrafter:
         if type(max_history) is not int or not 1 <= max_history <= 1024:
             raise ValueError("max_history must be an integer from 1 to 1024")
         self._max_history = max_history
-        self._eos = frozenset(eos_token_ids)
+        self._eos = frozenset(map(_token_key, eos_token_ids))
         self._request = local()
 
     def after_prefill(self) -> None:
@@ -382,6 +392,6 @@ class AdaptiveLookupDrafter:
         if max_nodes is not None and (type(max_nodes) is not int or max_nodes < 0):
             raise ValueError("max_nodes must be a nonnegative integer or None")
         limit = 15 if max_nodes is None else min(15, max_nodes)
-        eos = self._eos if eos_token_ids is None else frozenset(eos_token_ids)
+        eos = self._eos if eos_token_ids is None else frozenset(map(_token_key, eos_token_ids))
         paths = self._choose(committed, min(max_tokens, limit), limit, eos, True)
         return DraftTree.from_branches(paths)

@@ -399,6 +399,50 @@ def test_distinct_lookup_windows_match_scalar_prefixes():
     assert history._continuations() == (4, [(3, 4, 5, 6, 7, 8, 1, 2)])
 
 
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int64])
+def test_integer_scalar_history_matches_repeated_tokens(dtype):
+    tokens = list(torch.tensor([1, 2, 3, 1, 2, 3, 1, 2], dtype=dtype))
+    drafter = AdaptiveLookupDrafter({1: 10, 3: 0.1})
+
+    assert drafter.propose(tokens, 2) == [3, 1]
+
+
+def test_integer_scalar_history_uses_the_measured_fork():
+    expected = DraftTree.from_branches([[6, 10], [8, 11]])
+    drafter = AdaptiveLookupDrafter({1: 4}, tree_layouts=[{"parents": expected.parent, "cost": 0.25}])
+    tokens = [torch.tensor(2), 8, 11, torch.tensor(2), 6, 10, torch.tensor(2)]
+
+    assert drafter.propose_tree(tokens, 2) == expected
+
+
+def test_integer_scalar_history_matches_stop_ids_by_value():
+    tokens = [1, 2, 3, 9, 8, 1, 2]
+    drafter = AdaptiveLookupDrafter({1: 8, 2: 1, 3: 0.3, 4: 0.1}, eos_token_ids=[torch.tensor(9)])
+
+    assert drafter.propose(tokens, 3) == [3]
+    assert drafter.propose_tree(tokens, 3, eos_token_ids=[torch.tensor(3)]) == DraftTree([], [])
+
+
+def test_integer_scalar_history_keeps_confirmed_values():
+    token = torch.tensor(1)
+    history = _History(frozenset())
+    history.append(token)
+    token.fill_(2)
+    history.append(token)
+
+    assert history.tokens == [1, 2]
+    assert dict(history.positions) == {1: [0], 2: [1]}
+
+
+def test_integer_scalar_history_updates_frequent_roots():
+    history = _History(frozenset())
+    for token in [2, 1, 2, 3, 1, 2, 4]:
+        history.append(torch.tensor(token))
+
+    assert history.roots == [2, 1, 4, 3]
+    assert history.positions[2] == [0, 2, 5]
+
+
 def test_past_matches_change_whether_a_linear_draft_is_worth_its_cost():
     drafter = AdaptiveLookupDrafter({1: 1, 2: 1.55}, {})
     assert drafter.propose([1, 2] * 13 + [1], 1) == [2]
