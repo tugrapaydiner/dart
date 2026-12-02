@@ -94,6 +94,13 @@ def _measure(target, state, pending, arms, repeats, rng, *, paired=False):
     return {key: median(times) for key, times in sorted(samples.items())}
 
 
+def _lookup_table(samples):
+    costs = {"block_costs": {}, "tree_costs": {}}
+    for (kind, rows, _), ms in samples.items():
+        costs[kind][rows] = ms
+    return lookup_cost_tables(costs)
+
+
 @torch.inference_mode()
 def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repeats: int = 3, seed: int = 17,
                          outcome: str = "reject", block_accepts: int | None = None) -> dict[str, dict[int, float]]:
@@ -115,10 +122,54 @@ def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repe
     rng = Random(seed)
     draft = rng.sample(candidates, min(15, len(candidates)))  # Keep the same shape order across outcomes.
     arms = _calibration_shapes(draft, 9, reference, block_accepts, outcome)
-    costs = {"block_costs": {}, "tree_costs": {}}
-    for (kind, rows, _), ms in _measure(target, state, pending, arms, repeats, rng).items():
-        costs[kind][rows] = ms
-    return lookup_cost_tables(costs)
+    return _lookup_table(_measure(target, state, pending, arms, repeats, rng))
+
+
+def _tree_layout(parents, row):
+    if (not isinstance(parents, Sequence) or isinstance(parents, (str, bytes, bytearray))
+            or not 2 <= len(parents) <= 15):
+        raise ValueError("tree parents must describe 2 to 15 nodes")
+    tree = DraftTree(list(range(len(parents))), list(parents))
+    if len(set(tree.parent)) == len(tree):
+        raise ValueError("the selected tree must have a branch")
+    if type(row) is not int or not 0 <= row <= len(tree):
+        raise ValueError("the retained row must be zero or a packed node row")
+    path = []
+    while row:
+        path.append(row - 1)
+        row = tree.parent[row - 1] + 1
+    return tree, path[::-1]
+
+
+@torch.inference_mode()
+def measure_tree_costs(target: TargetModel, prompt_ids: Sequence[int], parents: Sequence[int], *,
+                       retained_row: int = 0, repeats: int = 3, seed: int = 17) -> dict[str, dict[int, float]]:
+    """Price greedy and one packed tree at a chosen final row. Row zero rejects every root.
+
+    The lookup table stores the tree price by row count. The measurement applies to the supplied geometry and outcome.
+    """
+    _validate_options(repeats, seed, None)
+    tree, path = _tree_layout(parents, retained_row)
+    children = {}
+    for node, parent in enumerate(tree.parent):
+        children.setdefault(parent, []).append(node)
+    width = max(map(len, children.values()))
+    state, pending, reference, eligible = _prepare_prefix(
+        target, prompt_ids, len(path), minimum_tokens=width, max_block_rows=max(tree.depths) + 2,
+    )
+    rng = Random(seed)
+    pool = rng.sample(eligible, min(len(eligible), width + 1))
+    following = dict(zip([-1, *path], reference, strict=True))
+    for parent, siblings in children.items():
+        correct = following.get(parent)
+        others = (t for t in pool if t != correct)
+        for node in siblings:
+            token = correct if node in path else next(others, None)
+            if token is None:
+                raise ValueError("too few distinct nonterminal tokens for the requested sibling outcome")
+            tree.tokens[node] = token
+    arms = [("block_costs", DraftTree.chain([]), 0, reference[:1]), ("tree_costs", tree, retained_row, reference)]
+    return _lookup_table(_measure(target, state, pending, arms, repeats, rng, paired=True))
 
 
 def _block_lengths(max_drafts: int | None, draft_lengths: Sequence[int] | None) -> Sequence[int]:
@@ -175,6 +226,15 @@ def run(args) -> int:
 
     _validate_options(args.repeats, args.seed, args.block_accepts)
     block_outcomes = getattr(args, "block_outcomes", False)
+    parents = getattr(args, "tree_parents", None)
+    row = getattr(args, "tree_row", None)
+    if row is not None and parents is None:
+        raise ValueError("--tree-row requires --tree-parents")
+    if parents is not None:
+        if block_outcomes or args.outcome != "reject" or args.block_accepts is not None:
+            raise ValueError("--tree-parents takes --tree-row to select its outcome")
+        row = 0 if row is None else row
+        _tree_layout(parents, row)
     max_drafts = getattr(args, "max_block_drafts", None)
     draft_lengths = getattr(args, "block_draft_lengths", None)
     if draft_lengths is not None and not block_outcomes:
@@ -192,7 +252,11 @@ def run(args) -> int:
     with build_engine(config) as engine:
         prompt_ids = engine.target.tokenizer.encode(text, add_special_tokens=True, truncation=False)
         start = perf_counter()
-        if block_outcomes:
+        if parents is not None:
+            costs = measure_tree_costs(engine.target, prompt_ids, parents, retained_row=row,
+                                       repeats=args.repeats, seed=args.seed)
+            description = f"greedy and a {len(parents)}-node tree at row {row}"
+        elif block_outcomes:
             surface = measure_block_outcomes(engine.target, prompt_ids, repeats=args.repeats, seed=args.seed,
                                              max_drafts=max_drafts, draft_lengths=draft_lengths)
             costs = {"block_outcomes": surface}

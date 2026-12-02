@@ -74,6 +74,86 @@ def test_accepted_calibration_uses_selected_slot(monkeypatch, outcome):
     assert len(seen) == 23 and set(seen.values()) == {2}
 
 
+@pytest.mark.parametrize("row, path", [(0, []), (2, [1]), (3, [1, 2]), (4, [0, 3]), (6, [1, 2, 5])])
+def test_selected_tree_measures_the_requested_path(monkeypatch, row, path):
+    from benchmarks import lookup_calibration as calib
+
+    target = build_tiny_target()
+    target.model.lm_head.weight.detach().zero_()
+    target.model.config.max_position_embeddings = 7  # Three prompt tokens, pending, and three levels.
+    target.eos_token_ids = frozenset()
+    parents = [-1, -1, 1, 0, 2, 2]
+    verify = calib.verify_tree_greedy
+    seen = Counter()
+
+    def record(target, state, pending, tree, **kwargs):
+        assert state.seq_len == 3
+        result = verify(target, state, pending, tree, **kwargs)
+        if len(tree):
+            assert tree.parent == parents
+            assert len(set(zip(parents, tree.tokens))) == len(tree)
+            assert [tree.tokens[i] for i in path] == [0] * len(path)
+            assert result.hidden_index == row and result.n_draft_accepted == len(path)
+            assert result.committed == [0] * (1 + len(path))
+        seen[len(tree)] += 1
+        return result
+
+    monkeypatch.setattr(calib, "verify_tree_greedy", record)
+    costs = calib.measure_tree_costs(target, [5, 4, 6], parents, retained_row=row, repeats=1)
+    assert seen == {0: 2, 6: 2}
+    assert set(costs["block_costs"]) == {1} and set(costs["tree_costs"]) == {7}
+    with pytest.raises(ValueError, match="4 free context positions"):
+        calib.measure_tree_costs(target, [3, 4, 5, 6], parents, retained_row=row)
+
+
+@pytest.mark.parametrize("parents, row", [
+    ([], 0), ([-1] * 16, 0), ([-1, 0, 1], 1), ([-1, True, -1], 0),
+    ([-1, 1, -1], 0), ([-1, -1], -1), ([-1, -1], 3), ([-1, -1], True),
+])
+def test_selected_tree_rejects_invalid_layout_before_model_access(parents, row):
+    from benchmarks.lookup_calibration import measure_tree_costs
+
+    with pytest.raises(ValueError):
+        measure_tree_costs(None, [1], parents, retained_row=row)
+
+
+def test_selected_tree_handles_limited_siblings_and_eos():
+    from benchmarks.lookup_calibration import measure_tree_costs
+
+    target = build_tiny_target()
+    target.model.lm_head.weight.detach().zero_()
+    vocab = range(target.model.config.vocab_size)
+    target.eos_token_ids = frozenset(t for t in vocab if t not in (1, 2))
+    assert 3 in measure_tree_costs(target, [1], [-1, -1], repeats=1)["tree_costs"]
+    with pytest.raises(ValueError, match="nonterminal"):
+        measure_tree_costs(target, [1], [-1, -1], retained_row=1)
+    target.eos_token_ids = frozenset(t for t in vocab if t not in (0, 1))
+    with pytest.raises(ValueError, match="distinct"):
+        measure_tree_costs(target, [1], [-1, -1])
+    assert 3 in measure_tree_costs(target, [1], [-1, -1], retained_row=2, repeats=1)["tree_costs"]
+
+
+def test_selected_tree_cli_writes_a_lookup_table(inputs, capsys):
+    args, out, loaded = inputs
+    assert cli.main([*args, "--tree-parents", "-1", "0", "0", "--tree-row", "3", "--repeats", "1"]) == 0
+    costs = json.loads(out.read_text())
+    assert set(costs["block_costs"]) == {"1"} and set(costs["tree_costs"]) == {"4"}
+    preset = supra_config(args[2], policy="adaptive_lookup", lookup_costs=costs)
+    assert loaded == [preset["target"]] and "row 3" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flags", [
+    ["--tree-row", "1"], ["--tree-parents", "-1", "0"], ["--tree-parents", "-1", "-1", "--tree-row", "3"],
+    ["--tree-parents", "-1", "-1", "--block-outcomes"], ["--tree-parents", "-1", "-1", "--block-accepts", "1"],
+    ["--tree-parents", "-1", "-1", "--outcome", "accept-first"],
+])
+def test_selected_tree_cli_checks_options_before_loading(inputs, flags):
+    args, out, loaded = inputs
+    with pytest.raises(SystemExit) as error:
+        cli.main([*args, *flags])
+    assert error.value.code == 2 and not loaded and not out.exists()
+
+
 def test_accepted_calibration_refuses_terminal_correction(monkeypatch):
     from benchmarks import lookup_calibration as calib
 

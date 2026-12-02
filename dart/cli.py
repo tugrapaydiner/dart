@@ -39,8 +39,13 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--native-rms-norm", action="store_true", help="use PyTorch RMSNorm for float32 Llama layers")
     calibrate.add_argument("--prompt-file", required=True, help="local UTF-8 prompt with room for the longest measured block")
     calibrate.add_argument("--out", required=True, help="new JSON file for measured verifier costs")
-    calibrate.add_argument("--block-outcomes", action="store_true",
-                           help="measure block timings by row count and accepted draft length")
+    geometry = calibrate.add_mutually_exclusive_group()
+    geometry.add_argument("--block-outcomes", action="store_true",
+                          help="measure block timings by row count and accepted draft length")
+    geometry.add_argument("--tree-parents", nargs="+", type=int, metavar="P",
+                          help="price greedy and one packed tree using parent indices (-1 for roots)")
+    calibrate.add_argument("--tree-row", type=int, metavar="N",
+                           help="final row to retain with --tree-parents (0 for a miss, 1 for the first node)")
     lengths = calibrate.add_mutually_exclusive_group()
     lengths.add_argument("--max-block-drafts", type=int, choices=range(16), metavar="N",
                          help="measure through N draft tokens with --block-outcomes, 0-15 (default: 8)")
