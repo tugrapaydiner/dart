@@ -7,6 +7,7 @@ import time
 import weakref
 from contextlib import ExitStack
 from importlib.metadata import version
+from itertools import pairwise, product
 
 import torch
 from packaging.version import Version
@@ -48,6 +49,29 @@ def _check_kv_storage(tensor, packed_shape, workspace):
     if (packed_shape != workspace.shape or tensor.dtype != workspace.dtype
             or tensor.device != workspace.device or tensor.layout != workspace.layout):
         raise ValueError("cache storage does not match the prepared replay workspace")
+
+
+def _overlapping_entries(shape, strides):
+    axes = sorted((stride, size) for size, stride in zip(shape, strides) if size > 1)
+    span = count = 1
+    uncertain = 0
+    for i, (stride, size) in enumerate(axes):
+        if stride < span:
+            uncertain = i + 1
+        span += stride * (size - 1)
+        count *= size
+        if count > span:
+            return True  # More entries than distinct storage positions.
+    if not uncertain:
+        return False
+
+    axes = axes[:uncertain]  # Later axes separate entire copies of this layout.
+    stride, size = max(axes, key=lambda axis: axis[1])
+    axes.remove((stride, size))
+    offsets = (sum(indices) for indices in product(*(range(0, s * n, s) for s, n in axes)))
+    # Starts with the same remainder pass through the same storage positions.
+    starts = sorted(offsets, key=lambda offset: (offset % stride, offset))
+    return any((b - a) % stride == 0 and b - a < size * stride for a, b in pairwise(starts))
 
 
 class ReplayCache(DynamicCache):
@@ -377,6 +401,7 @@ class CudaGraphTarget(TargetModel):
         self._layer_settings = self._settings_signature()
         self._model_tensors = tuple(tensor.detach() for tensor in (*self.model.parameters(), *self.model.buffers()))
         self._workspace = _Workspace(self.model, capacity)
+        self._writable_strides = None  # The workspace fixes the required shape.
         self._workspace_end = max((*sizes, *greedy_chunk_sizes), default=0) if replay else 0
         self._workspace_dirty = False
         self._resident_cache = None
@@ -506,10 +531,12 @@ class CudaGraphTarget(TargetModel):
             raise ValueError("cache belongs to a different replay target")
         storage = cache._buffer.tensor if type(cache) is ReplayCache else cache.storage
         _check_kv_storage(storage, storage.shape, self._workspace.storage)
-        if not storage.is_contiguous() and any(
-            size > 1 and stride == 0 for size, stride in zip(storage.shape, storage.stride())
-        ):
-            raise ValueError("replay cache storage cannot broadcast writable KV entries")
+        if not storage.is_contiguous():
+            strides = storage.stride()
+            if strides != self._writable_strides:
+                if _overlapping_entries(storage.shape, strides):
+                    raise ValueError("replay cache storage cannot broadcast or overlap writable KV entries")
+                self._writable_strides = strides
         if cache.length > self.capacity:
             raise ValueError("cache prefix exceeds replay capacity")
         return storage

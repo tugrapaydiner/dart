@@ -1,6 +1,7 @@
 import copy
 import gc
 import weakref
+from itertools import product
 
 import pytest
 import torch
@@ -217,6 +218,80 @@ def test_broadcast_snapshot_rejected_before_writing(pair, mode, axis):
     else:
         step()
     check_cache(state, ref)
+
+
+@pytest.mark.parametrize('mode', ['logits', 'predictions', '2', 'gather'])
+def test_strided_snapshot_overlap_preserves_both_requests(pair, mode):
+    base, target = pair
+    state, _ = target.prefill([3, 5, 7])
+    ref, _ = base.prefill([3, 5, 7])
+    forward(base, target, ref, state, 'predictions', 11)
+    saved = state.cache.storage
+    strides = list(saved.stride())
+    if mode == 'gather':
+        unit = strides[3]
+        strides[0], strides[1], strides[3] = 3 * unit, 5 * unit, 8 * unit
+    else:
+        strides[-2] = 1  # Neighboring tokens share head entries.
+    view = torch.empty_strided(saved.shape, strides, dtype=saved.dtype, device=saved.device)
+    view.zero_()
+    state.cache.storage = view
+    other, _ = target.prefill([2, 4])
+    target.forward_predictions(other, [13])
+    workspace = target._workspace.storage.clone()
+
+    def step():
+        if mode == 'gather':
+            return target.gather_tree_tail(state, 1, [2, 0])
+        return forward(base, target, ref, state, mode, 17)
+
+    with pytest.raises(ValueError, match='overlap'):
+        step()
+    assert state.seq_len == 4 and not state._failed and state.cache.storage is view
+    assert view.count_nonzero() == 0
+    assert target._resident_cache() is other.cache and not target._workspace_dirty
+    assert torch.equal(workspace.view(torch.uint8), target._workspace.storage.view(torch.uint8))
+    state.cache.storage = saved
+    if mode == 'gather':
+        base.gather_tree_tail(ref, 1, [2, 0])
+    step()
+    check_cache(state, ref)
+
+
+def test_strided_snapshot_holes_can_interleave_without_aliasing(pair):
+    base, target = pair
+    state, _ = target.prefill([3, 5, 7])
+    ref, _ = base.prefill([3, 5, 7])
+    forward(base, target, ref, state, 'predictions', 11)
+    saved = state.cache.storage
+    strides = list(saved.stride())
+    unit = strides[3]
+    strides[0], strides[1], strides[3] = 4 * unit, 7 * unit, 9 * unit
+    with torch.inference_mode():
+        view = torch.empty_strided(saved.shape, strides, dtype=saved.dtype, device=saved.device)
+        view.copy_(saved)
+        state.cache.storage = view
+        view[0, 1, ..., 0, :].add_(0.125)
+        ref.cache.layers[0].values[..., 0, :].add_(0.125)
+    forward(base, target, ref, state, '2', 17)
+    check_cache(state, ref)
+    assert state.cache.storage is view
+
+    with torch.inference_mode():
+        strides[1] = strides[3] - strides[0]
+        view.as_strided_(view.shape, strides)
+    with pytest.raises(ValueError, match='overlap'):
+        target.forward_predictions(state, [19])
+
+
+def test_strided_snapshot_overlap_agrees_with_storage_offsets():
+    from dart.models.replay import _overlapping_entries
+
+    shape = (2, 3, 2)
+    indices = list(product(*(range(n) for n in shape)))
+    for strides in product(range(9), repeat=len(shape)):
+        offsets = {sum(i * s for i, s in zip(index, strides)) for index in indices}
+        assert _overlapping_entries(shape, strides) == (len(offsets) != len(indices))
 
 
 def test_writable_strided_snapshot_preserves_external_updates(pair):
