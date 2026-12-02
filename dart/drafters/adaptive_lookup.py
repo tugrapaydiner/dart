@@ -65,8 +65,9 @@ def lookup_cost_tables(tables: Mapping | None) -> dict[str, dict]:
 
 
 class _History:
-    def __init__(self, eos: frozenset[int]) -> None:
+    def __init__(self, eos: frozenset[int], copy_window: int = 8) -> None:
         self.eos = eos
+        self.copy_window = copy_window
         self.tokens: list[int] = []
         self.positions: dict[int, list[int]] = defaultdict(list)
         self._indexed: dict[int, int] = {}
@@ -98,14 +99,17 @@ class _History:
         tokens = self.tokens
         token = tokens[-1]
         scanned = self._indexed.get(token, 0)
-        while positions[scanned] + 8 < len(tokens):
+        while positions[scanned] + self.copy_window < len(tokens):
             end = positions[scanned]
-            tail = tuple(tokens[end + 1:end + 9])
+            tail = tuple(tokens[end + 1:end + 1 + self.copy_window])
             for width in range(1, min(4, end + 1) + 1):
                 suffix = tuple(tokens[end + 1 - width:end + 1])
                 previous = self._tails.get(suffix, ())
                 if not previous or previous[0] != tail:
-                    self._tails[suffix] = (tail, *previous[:1])  # Keep the two newest distinct paths.
+                    keep = previous[:1]
+                    if self.copy_window > 8 and keep and keep[0][:8] == tail[:8]:
+                        keep = previous[1:]  # The same branch has a newer continuation.
+                    self._tails[suffix] = (tail, *keep)
             scanned += 1
         self._indexed[token] = scanned
         return positions[scanned:]
@@ -113,7 +117,7 @@ class _History:
     def _continuations(self):
         tokens = self.tokens
         positions = self.positions[tokens[-1]]
-        indexed = len(positions) >= 32 and positions[-1] - positions[-3] >= 8 and self._indexable
+        indexed = len(positions) >= 32 and positions[-1] - positions[-3] >= self.copy_window and self._indexable
         if indexed:
             positions = self._index_complete_tails(positions)
         for length in range(min(4, len(tokens) - 1), 0, -1):
@@ -125,13 +129,16 @@ class _History:
                     break
                 if tokens[end - length + 1:end + 1] != suffix:
                     continue
-                path = tuple(tokens[end + 1:end + 9])
-                if path not in branches:
+                path = tuple(tokens[end + 1:end + 1 + self.copy_window])
+                if not branches or path[:8] != branches[0][:8]:
                     branches.append(path)
                     if len(branches) == 2:
                         break
             if indexed and len(branches) < 2:
-                branches.extend(self._tails.get(tuple(suffix), ())[:2 - len(branches)])  # Recent tails are shorter.
+                older = self._tails.get(tuple(suffix), ())
+                if branches and len(branches[0]) >= 8 and older and branches[0][:8] == older[0][:8]:
+                    older = older[1:]
+                branches.extend(older[:2 - len(branches)])
             if branches:
                 return length, branches
         return 0, []
@@ -241,8 +248,8 @@ class AdaptiveLookupDrafter:
     width to costs at every accepted depth. It overrides scalar block prices
     at those widths. Supply block row 1 for greedy fallback.
     Missing shapes are skipped. With the tree verifier the drafter can choose
-    several branches. The block verifier uses linear candidates. Both support
-    up to eight draft positions and fifteen nodes. Requests longer than
+    several branches. The block verifier uses linear candidates. A measured
+    copy can use up to fifteen draft positions. Requests longer than
     max_history use greedy fallback.
     """
 
@@ -259,7 +266,8 @@ class AdaptiveLookupDrafter:
             raw["block_outcomes"] = block_outcomes
         tables = lookup_cost_tables(raw)
         self._block = tables["block_costs"]
-        self._copy_widths = tuple(width for width in range(1, 9) if width + 1 in self._block)
+        self._copy_widths = tuple(rows - 1 for rows in sorted(self._block) if rows > 1)
+        self._copy_window = max(8, max(self._block) - 1)
         for rows, curve in tables.get("block_outcomes", {}).items():
             if any(value != curve[0] for value in curve.values()):
                 self._block[rows] = tuple(curve[i] for i in range(rows))
@@ -287,12 +295,12 @@ class AdaptiveLookupDrafter:
             return ()
         if not committed or max_tokens <= 0 or max_nodes == 0:
             return ()
-        copy_fits = self._copy_widths and self._copy_widths[0] <= min(max_tokens, max_nodes)
+        copy_fits = self._copy_widths and self._copy_widths[0] <= min(max_tokens, max_nodes, len(committed))
         if not copy_fits and (not allow_tree or not any(rows <= max_nodes + 1 for rows in self._tree)):
             return ()  # A later round can index the confirmed prefix if its budget grows.
         history = getattr(self._request, "history", None)
         if history is None or history.eos != eos or committed[:len(history.tokens)] != history.tokens:
-            history = _History(eos)
+            history = _History(eos, self._copy_window)
         for token in committed[len(history.tokens):]:
             history.append(token)
         if hasattr(self._request, "history"):

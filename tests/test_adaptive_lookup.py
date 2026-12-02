@@ -44,6 +44,74 @@ def test_unpriced_lookup_skips_history(monkeypatch, blocks, trees, verifier, dep
         assert drafter.propose_tree(tokens, depth, max_nodes=nodes) == DraftTree.chain([])
 
 
+@pytest.mark.parametrize("width", range(9, 16))
+@pytest.mark.parametrize("with_outcomes", [False, True])
+def test_long_measured_copy_honors_prices_and_budgets(width, with_outcomes):
+    rows = width + 1
+    curve = {str(n): 0.2 + 0.01 * n for n in range(rows)}
+    drafter = (AdaptiveLookupDrafter({"1": 2}, block_outcomes={str(rows): curve}) if with_outcomes
+               else AdaptiveLookupDrafter({"1": 2, str(rows): 0.25}))
+    path = list(range(10, 25))
+    history = [1, *path, 3, 1]
+    drafter.after_prefill()
+    try:
+        assert drafter.propose(history, width - 1) == []
+        assert drafter.propose_tree(history, 15, max_nodes=width - 1) == DraftTree.chain([])
+        assert drafter.propose(history, 15) == path[:width]
+        assert drafter.propose_tree(history, width, max_nodes=15) == DraftTree.chain(path[:width])
+    finally:
+        drafter.finish_request()
+
+
+def test_one_confirmed_token_still_supplies_a_priced_root():
+    drafter = AdaptiveLookupDrafter({1: 2, 2: 0.2, 16: 0.02})
+    assert drafter.propose([5], 15) == [5]
+
+
+def test_long_measured_copy_stops_before_eos():
+    path = list(range(10, 25))
+    drafter = AdaptiveLookupDrafter({1: 2, 11: 0.2, 16: 0.02}, eos_token_ids={20})
+    history = [1, *path, 3, 1]
+    assert drafter.propose(history, 15) == path[:10]
+    assert drafter.propose_tree(history, 15, eos_token_ids=()) == DraftTree.chain(path)
+
+
+def test_long_measured_copy_keeps_recent_distinct_branches():
+    window = 15
+    history = _History(frozenset(), window)
+    head = list(range(10, 18))
+    stream = ([3, *head, 41, 42, 43, 44, 45, 46, 47, 3, 21, 22, 23, 3, *head, 50, 51, 52, 53] * 22
+              + [3, *head, 71, 72, 3, *head, 81, 82, 83, 3])
+    for size, token in enumerate(stream, 1):
+        history.append(token)
+        if token != 3 and size % 17:
+            continue
+        for n in range(min(4, size - 1), 0, -1):
+            suffix = stream[size - n:size]
+            distinct = {}
+            for end in range(size - 1, n - 1, -1):
+                if stream[end - n:end] == suffix:
+                    path = tuple(stream[end:min(size, end + window)])
+                    distinct.setdefault(path[:8], path)
+            if distinct:
+                assert history._continuations() == (n, list(distinct.values())[:2])
+                break
+        else:
+            assert history._continuations() == (0, [])
+    assert history._indexed
+
+
+@pytest.mark.parametrize("width", [9, 12, 15])
+def test_long_measured_copy_preset_uses_the_calibrated_depth(tmp_path, width):
+    from dart.presets import supra_config
+
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    table = {"block_costs": {"1": 2}, "block_outcomes": {str(width + 1): dict.fromkeys(range(width + 1), 1)}}
+    preset = supra_config(tmp_path, policy="adaptive_lookup", lookup_costs=table)
+    assert preset["decode"]["draft_len"] == width
+    assert preset["decode"]["max_tree_nodes"] == 15
+
+
 def test_unpriced_lookup_resumes_from_confirmed_tokens():
     drafter = AdaptiveLookupDrafter(block_outcomes={1: {0: 2}, 4: dict.fromkeys(range(4), 1)})
     tokens = [3, 5, 6, 7, 3]
@@ -421,7 +489,7 @@ def test_copy_survival_reads_each_priced_step_once(outcomes):
             return super().get(key, default)
 
     drafter.after_prefill()
-    drafter.propose(tokens[:1], 2)
+    drafter.propose(tokens[:2], 2)
     history = drafter._request.history
     history.survival = Feedback(history.survival.default_factory, history.survival)
     assert drafter.propose_tree(tokens, 8, max_nodes=5) == DraftTree.chain(path[:5])

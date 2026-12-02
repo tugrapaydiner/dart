@@ -39,10 +39,11 @@ def supra_config(model_path: str | Path, device: str = "cpu", *, native_rms_norm
     if policy == "adaptive_lookup":
         from dart.drafters.adaptive_lookup import lookup_cost_tables
 
-        config["lanes"] = {"adaptive_lookup": lookup_cost_tables(lookup_costs)}
+        tables = lookup_cost_tables(lookup_costs)
+        config["lanes"] = {"adaptive_lookup": tables}
         config["target"]["attn_implementation"] = "eager"
         config["verifier"] = "tree"
-        config["decode"].update(draft_len=8, max_tree_nodes=15)
+        config["decode"].update(draft_len=max(8, max(tables["block_costs"]) - 1), max_tree_nodes=15)
     elif policy != "fixed":
         config["scheduler"] = {"type": policy}
     if policy == "cost_table":
