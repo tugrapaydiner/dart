@@ -133,6 +133,28 @@ def test_selected_tree_handles_limited_siblings_and_eos():
     assert 3 in measure_tree_costs(target, [1], [-1, -1], retained_row=2, repeats=1)["tree_costs"]
 
 
+def test_selected_tree_cli_can_keep_a_layout_price(inputs):
+    args, out, _ = inputs
+    flags = ["--tree-parents", "-1", "0", "-1", "2", "--tree-row", "2", "--tree-layout-only", "--repeats", "1"]
+    assert cli.main([*args, *flags]) == 0
+    costs = json.loads(out.read_text())
+    layout, = costs["tree_layouts"]
+    assert costs["tree_costs"] == {} and layout["parents"] == [-1, 0, -1, 2] and layout["cost"] > 0
+    costs["block_costs"]["1"] = 100 * layout["cost"]
+    preset = supra_config(args[2], policy="adaptive_lookup", lookup_costs=costs)
+    with factory.build_engine(preset) as engine:
+        assert engine.drafter.propose_tree([4, 8, 9, 4, 6, 7, 4], 2).parent == layout["parents"]
+        assert engine.drafter.propose_tree([3, 4, 5, 6], 1).parent == []
+
+
+def test_layout_price_flag_requires_tree_parents(inputs, capsys):
+    args, out, loaded = inputs
+    with pytest.raises(SystemExit) as error:
+        cli.main([*args, "--tree-layout-only"])
+    assert error.value.code == 2 and not loaded and not out.exists()
+    assert "--tree-layout-only requires --tree-parents" in capsys.readouterr().err
+
+
 def test_selected_tree_cli_writes_a_lookup_table(inputs, capsys):
     args, out, loaded = inputs
     assert cli.main([*args, "--tree-parents", "-1", "0", "0", "--tree-row", "3", "--repeats", "1"]) == 0

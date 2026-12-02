@@ -46,6 +46,8 @@ def _parser() -> argparse.ArgumentParser:
                           help="price greedy and one packed tree using parent indices (-1 for roots)")
     calibrate.add_argument("--tree-row", type=int, metavar="N",
                            help="final row to retain with --tree-parents (0 for a miss, 1 for the first node)")
+    calibrate.add_argument("--tree-layout-only", action="store_true",
+                           help="apply the measured tree price only to the supplied parent layout")
     lengths = calibrate.add_mutually_exclusive_group()
     lengths.add_argument("--max-block-drafts", type=int, choices=range(16), metavar="N",
                          help="measure through N draft tokens with --block-outcomes, 0-15 (default: 8)")
@@ -61,7 +63,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--policy", choices=("fixed", "time", "cost_table", "adaptive_lookup"),
                              help="model policy (default: fixed); cost_table tries block/tree drafts")
         command.add_argument("--lookup-costs", metavar="FILE",
-                             help="select adaptive lookup using local JSON block_costs or block_outcomes and optional tree_costs")
+                             help="load block_costs or block_outcomes with optional tree_costs and tree_layouts")
         command.add_argument("--norm-control", action="store_true", help="compare with original RMSNorm; requires --native-rms-norm")
         command.add_argument("--corpus", help="versioned corpus directory; otherwise generate the fixed pilot")
         command.add_argument("--split", choices=("train", "validation", "test"), default="validation")

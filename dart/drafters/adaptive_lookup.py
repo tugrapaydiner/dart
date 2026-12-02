@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from itertools import pairwise
 from math import fsum
 from numbers import Real
@@ -24,6 +24,12 @@ def _row_count(key, minimum: int, maximum: int) -> int:
     return rows
 
 
+def _elapsed(cost) -> float:
+    if isinstance(cost, bool) or not isinstance(cost, Real) or not 0 < cost <= float_info.max or float(cost) == 0:
+        raise ValueError("verification costs must be positive and finite")
+    return float(cost)
+
+
 def _costs(values: Mapping, minimum_rows: int, maximum_rows: int = 16) -> dict[int, float]:
     if not isinstance(values, Mapping):
         raise ValueError("verification costs must map row counts to elapsed times")
@@ -32,18 +38,43 @@ def _costs(values: Mapping, minimum_rows: int, maximum_rows: int = 16) -> dict[i
         rows = _row_count(key, minimum_rows, maximum_rows)
         if rows in result:
             raise ValueError(f"duplicate verification cost for {rows} rows")
-        if isinstance(cost, bool) or not isinstance(cost, Real) or not 0 < cost <= float_info.max or float(cost) == 0:
-            raise ValueError("verification costs must be positive and finite")
-        result[rows] = float(cost)
+        result[rows] = _elapsed(cost)
     return result
 
 
-def lookup_cost_tables(tables: Mapping | None) -> dict[str, dict]:
+def lookup_tree_template(parents: Sequence[int]) -> DraftTree:
+    """Build a bounded branching template from packed parent indices."""
+    if (not isinstance(parents, Sequence) or isinstance(parents, (str, bytes, bytearray))
+            or not 2 <= len(parents) <= 15):
+        raise ValueError("tree parents must describe 2 to 15 nodes")
+    tree = DraftTree(list(range(len(parents))), list(parents))
+    if len(set(tree.parent)) == len(tree):
+        raise ValueError("the selected tree must have a branch")
+    return tree
+
+
+def _layout_prices(entries):
+    if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes, bytearray)):
+        raise ValueError("tree_layouts must be a sequence of layout prices")
+    prices = {}
+    for entry in entries:
+        if not isinstance(entry, Mapping) or entry.keys() != {"parents", "cost"}:
+            raise ValueError("each tree layout needs parents and a cost")
+        parents = tuple(lookup_tree_template(entry["parents"]).parent)
+        if parents in prices:
+            raise ValueError("duplicate tree layout price")
+        prices[parents] = _elapsed(entry["cost"])
+    return [{"parents": list(parents), "cost": cost} for parents, cost in prices.items()]
+
+
+def lookup_cost_tables(tables: Mapping | None) -> dict:
     """Validate measured costs and normalize row keys from Python or JSON."""
-    if not isinstance(tables, Mapping) or tables.keys() - {"block_costs", "tree_costs", "block_outcomes"}:
-        raise ValueError("lookup costs require block_costs or block_outcomes and optional tree_costs")
+    if not isinstance(tables, Mapping) or tables.keys() - {"block_costs", "tree_costs", "block_outcomes", "tree_layouts"}:
+        raise ValueError("lookup costs require block_costs or block_outcomes and optional tree_costs or tree_layouts")
     block = _costs(tables.get("block_costs", {}), 1)
     result = {"block_costs": block, "tree_costs": _costs(tables.get("tree_costs", {}), 3)}
+    if "tree_layouts" in tables:
+        result["tree_layouts"] = _layout_prices(tables["tree_layouts"])
     if "block_outcomes" in tables:
         supplied = tables["block_outcomes"]
         if not isinstance(supplied, Mapping):
@@ -251,7 +282,8 @@ class AdaptiveLookupDrafter:
     Costs are elapsed times in any common unit, keyed by forward row count
     including the pending token. Optional block_outcomes maps each measured
     width to costs at every accepted depth. It overrides scalar block prices
-    at those widths. Supply block row 1 for greedy fallback.
+    at those widths. Optional tree_layouts entries with parents and cost take
+    precedence over tree_costs for that exact packing. Supply block row 1 for greedy fallback.
     Missing shapes are skipped. With the tree verifier the drafter can choose
     several branches. The block verifier uses linear candidates. A measured
     copy can use up to fifteen draft positions. Requests longer than
@@ -263,12 +295,14 @@ class AdaptiveLookupDrafter:
 
     def __init__(self, block_costs: Mapping[int | str, float] | None = None,
                  tree_costs: Mapping[int | str, float] | None = None, *,
-                 block_outcomes: Mapping | None = None, max_history: int = 1024,
-                 eos_token_ids: Collection[int] = ()) -> None:
+                 block_outcomes: Mapping | None = None, tree_layouts: Sequence[Mapping] | None = None,
+                 max_history: int = 1024, eos_token_ids: Collection[int] = ()) -> None:
         raw = {"block_costs": {} if block_costs is None else block_costs,
                "tree_costs": {} if tree_costs is None else tree_costs}
         if block_outcomes is not None:
             raw["block_outcomes"] = block_outcomes
+        if tree_layouts is not None:
+            raw["tree_layouts"] = tree_layouts
         tables = lookup_cost_tables(raw)
         self._block = tables["block_costs"]
         self._copy_widths = tuple(rows - 1 for rows in sorted(self._block) if rows > 1)
@@ -277,6 +311,11 @@ class AdaptiveLookupDrafter:
             if any(value != curve[0] for value in curve.values()):
                 self._block[rows] = tuple(curve[i] for i in range(rows))
         self._tree = tables["tree_costs"]
+        self._layouts = {}
+        for entry in tables.get("tree_layouts", ()):
+            parents = tuple(entry["parents"])
+            self._layouts.setdefault(len(parents) + 1, {})[parents] = entry["cost"]
+        self._min_tree_rows = min(self._tree.keys() | self._layouts.keys(), default=17)
         if type(max_history) is not int or not 1 <= max_history <= 1024:
             raise ValueError("max_history must be an integer from 1 to 1024")
         self._max_history = max_history
@@ -293,6 +332,15 @@ class AdaptiveLookupDrafter:
     def observe(self, result) -> None:
         pass  # The next committed prefix supplies all feedback.
 
+    def _branch_cost(self, nodes, paths):
+        rows = nodes + 1
+        fallback = self._tree.get(rows)
+        layouts = self._layouts.get(rows)
+        if layouts is None:
+            return fallback
+        parents = tuple(DraftTree.from_branches(paths).parent) if paths else (-1,) * nodes
+        return layouts.get(parents, fallback)
+
     def _choose(self, committed, max_tokens, max_nodes, eos, allow_tree):
         if len(committed) > self._max_history:
             if hasattr(self._request, "history"):
@@ -301,7 +349,7 @@ class AdaptiveLookupDrafter:
         if not committed or max_tokens <= 0 or max_nodes == 0:
             return ()
         copy_fits = self._copy_widths and self._copy_widths[0] <= min(max_tokens, max_nodes, len(committed))
-        if not copy_fits and (not allow_tree or not any(rows <= max_nodes + 1 for rows in self._tree)):
+        if not copy_fits and (not allow_tree or self._min_tree_rows > max_nodes + 1):
             return ()  # A later round can index the confirmed prefix if its budget grows.
         history = getattr(self._request, "history", None)
         if history is None or history.eos != eos or committed[:len(history.tokens)] != history.tokens:
@@ -316,7 +364,7 @@ class AdaptiveLookupDrafter:
         for name, depth, nodes, paths in history.offer_shapes(max_tokens, self._copy_widths):
             if nodes > max_nodes or (nodes != depth and not allow_tree):
                 continue
-            cost = (self._block if nodes == depth else self._tree).get(nodes + 1)
+            cost = self._block.get(nodes + 1) if nodes == depth else self._branch_cost(nodes, paths)
             if cost is not None:
                 rank = (history.cost_per_token(name, depth, cost), nodes + 1)
                 if rank < best:

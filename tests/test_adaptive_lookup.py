@@ -225,6 +225,49 @@ def test_prices_fan_before_reading_root_tokens(prices, cap, selected):
         drafter.finish_request()
 
 
+@pytest.mark.parametrize("generic, pair_price, fan_price, use_pair, use_fan", [
+    ({}, 0.25, None, True, False),
+    ({}, None, 0.25, False, True),
+    ({}, 0.25, 40.0, True, False),
+    ({5: 0.25}, 40.0, None, False, True),
+    ({5: 40.0}, None, 0.25, False, True),
+])
+def test_layout_price_applies_to_the_packed_parents(generic, pair_price, fan_price, use_pair, use_fan):
+    pair = DraftTree.from_branches([[6, 10], [8, 11]])
+    fan = DraftTree.from_branches([[4], [3], [2], [1]])
+    layouts = [{"parents": tree.parent.copy(), "cost": price}
+               for tree, price in ((pair, pair_price), (fan, fan_price)) if price is not None]
+    drafter = AdaptiveLookupDrafter({1: 4}, generic, tree_layouts=layouts)
+    layouts[0]["parents"].clear()
+    none = DraftTree.chain([])
+    history = [2, 8, 11, 2, 6, 10, 2]
+    assert drafter.propose_tree(history, 2) == (pair if use_pair else none)
+    assert drafter.propose_tree([1, 2, 3, 4], 1) == (fan if use_fan else none)
+    assert drafter.propose_tree(history, 2, max_nodes=3) == none
+    assert drafter.propose_tree(history, 1) == none
+    assert drafter.propose(history, 2) == []
+
+
+@pytest.mark.parametrize("layouts", [
+    {}, "bad", [{"parents": [-1, -1]}], [{"parents": [-1, -1], "cost": 1, "x": 1}],
+    [{"parents": [-1, -1], "cost": 0}], [{"parents": [-1, -1], "cost": float("nan")}],
+    [{"parents": [-1, False, -1], "cost": 1}], [{"parents": [-1, 1, -1], "cost": 1}],
+    [{"parents": [-1, 0, 1], "cost": 1}], [{"parents": [-1] * 16, "cost": 1}],
+    [{"parents": [-1, -1], "cost": 1}, {"parents": (-1, -1), "cost": 2}],
+])
+def test_layout_price_rejects_invalid_entries(layouts):
+    with pytest.raises(ValueError):
+        AdaptiveLookupDrafter({1: 1}, tree_layouts=layouts)
+
+
+def test_layout_price_uses_the_tree_left_after_eos_clipping():
+    parents = [-1, -1, 1]
+    drafter = AdaptiveLookupDrafter({1: 4}, tree_layouts=[{"parents": parents, "cost": 0.25}])
+    history = [2, 8, 11, 2, 6, 10, 2]
+    assert drafter.propose_tree(history, 2, eos_token_ids={10}) == DraftTree([6, 8, 11], parents)
+    assert drafter.propose_tree(history, 2, eos_token_ids={11}) == DraftTree.chain([])
+
+
 def test_uses_recent_branches_and_prices_the_clipped_shape():
     drafter = AdaptiveLookupDrafter({1: 4, 3: 1}, {3: 0.5, 5: 0.1})
     tokens = [1, 8, 4, 1, 7, 3, 1]

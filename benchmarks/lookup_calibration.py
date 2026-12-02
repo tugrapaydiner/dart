@@ -10,7 +10,7 @@ from time import perf_counter
 import torch
 
 from benchmarks.timing import synchronize
-from dart.drafters.adaptive_lookup import lookup_cost_tables
+from dart.drafters.adaptive_lookup import lookup_cost_tables, lookup_tree_template
 from dart.models.target import TargetModel
 from dart.verification.tree_verify import DraftTree, verify_tree_greedy
 
@@ -126,12 +126,7 @@ def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repe
 
 
 def _tree_layout(parents, row):
-    if (not isinstance(parents, Sequence) or isinstance(parents, (str, bytes, bytearray))
-            or not 2 <= len(parents) <= 15):
-        raise ValueError("tree parents must describe 2 to 15 nodes")
-    tree = DraftTree(list(range(len(parents))), list(parents))
-    if len(set(tree.parent)) == len(tree):
-        raise ValueError("the selected tree must have a branch")
+    tree = lookup_tree_template(parents)
     if type(row) is not int or not 0 <= row <= len(tree):
         raise ValueError("the retained row must be zero or a packed node row")
     path = []
@@ -143,12 +138,15 @@ def _tree_layout(parents, row):
 
 @torch.inference_mode()
 def measure_tree_costs(target: TargetModel, prompt_ids: Sequence[int], parents: Sequence[int], *,
-                       retained_row: int = 0, repeats: int = 3, seed: int = 17) -> dict[str, dict[int, float]]:
+                       retained_row: int = 0, repeats: int = 3, seed: int = 17, layout_only: bool = False) -> dict:
     """Price greedy and one packed tree at a chosen final row. Row zero rejects every root.
 
-    The lookup table stores the tree price by row count. The measurement applies to the supplied geometry and outcome.
+    By default the tree price is keyed by row count. Set layout_only to require the same packed parents.
+    Either price measures the supplied stopping outcome.
     """
     _validate_options(repeats, seed, None)
+    if type(layout_only) is not bool:
+        raise ValueError("layout_only must be a boolean")
     tree, path = _tree_layout(parents, retained_row)
     children = {}
     for node, parent in enumerate(tree.parent):
@@ -169,7 +167,10 @@ def measure_tree_costs(target: TargetModel, prompt_ids: Sequence[int], parents: 
                 raise ValueError("too few distinct nonterminal tokens for the requested sibling outcome")
             tree.tokens[node] = token
     arms = [("block_costs", DraftTree.chain([]), 0, reference[:1]), ("tree_costs", tree, retained_row, reference)]
-    return _lookup_table(_measure(target, state, pending, arms, repeats, rng, paired=True))
+    costs = _lookup_table(_measure(target, state, pending, arms, repeats, rng, paired=True))
+    if layout_only:
+        costs["tree_layouts"] = [{"parents": tree.parent, "cost": costs["tree_costs"].pop(len(tree) + 1)}]
+    return costs
 
 
 def _block_lengths(max_drafts: int | None, draft_lengths: Sequence[int] | None) -> Sequence[int]:
@@ -228,6 +229,9 @@ def run(args) -> int:
     block_outcomes = getattr(args, "block_outcomes", False)
     parents = getattr(args, "tree_parents", None)
     row = getattr(args, "tree_row", None)
+    layout_only = getattr(args, "tree_layout_only", False)
+    if layout_only and parents is None:
+        raise ValueError("--tree-layout-only requires --tree-parents")
     if row is not None and parents is None:
         raise ValueError("--tree-row requires --tree-parents")
     if parents is not None:
@@ -254,7 +258,7 @@ def run(args) -> int:
         start = perf_counter()
         if parents is not None:
             costs = measure_tree_costs(engine.target, prompt_ids, parents, retained_row=row,
-                                       repeats=args.repeats, seed=args.seed)
+                                       repeats=args.repeats, seed=args.seed, layout_only=layout_only)
             description = f"greedy and a {len(parents)}-node tree at row {row}"
         elif block_outcomes:
             surface = measure_block_outcomes(engine.target, prompt_ids, repeats=args.repeats, seed=args.seed,
