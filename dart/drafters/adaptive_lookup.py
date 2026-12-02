@@ -193,14 +193,19 @@ class _History:
                 self.root_hits[rank] += 1
         pending = []
         for context, name, depth, paths in self.pending:
-            hits = [p for p in paths if p[0] == token]
+            hit = False
+            remaining = []
+            for path in paths:
+                if path[depth - 1] == token:
+                    hit = True
+                    if depth < len(path):
+                        remaining.append(path)
             for key in (context, None):
                 count = self.survival[key, name, depth]
-                count[0] += bool(hits)
+                count[0] += hit
                 count[1] += 1
-            tails = tuple(p[1:] for p in hits if len(p) > 1)
-            if tails:
-                pending.append((context, name, depth + 1, tails))
+            if remaining:
+                pending.append((context, name, depth + 1, remaining))
         positions = self.positions[token]
         positions.append(len(self.tokens))
         self._rank_root(token, len(positions))

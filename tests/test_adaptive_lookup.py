@@ -247,6 +247,32 @@ def test_copy_feedback_starts_one_record_for_the_first_branch():
     assert counts == {1, 2}
 
 
+@pytest.mark.parametrize("paths, tokens, hits", [
+    ([(3, 4, 5)], [3, 4, 9], [1, 1, 0]),
+    ([(3, 4), (3, 4, 5, 6)], [3, 4, 5, 6], [1, 1, 1, 1]),
+    ([(3, 4, 5), (3, 8, 9)], [3, 8, 5], [1, 1, 0]),
+])
+def test_feedback_reads_paths_in_place(paths, tokens, hits):
+    slices = []
+
+    class TrackedPath(tuple):
+        def __getitem__(self, index):
+            if isinstance(index, slice):
+                slices.append(index)
+            return super().__getitem__(index)
+
+    history = _History(frozenset())
+    context = (2, len(paths) == 2)
+    name = "pair" if len(paths) == 2 else "copy"
+    history.pending = [(context, name, 1, tuple(TrackedPath(path) for path in paths))]
+    for depth, (token, hit) in enumerate(zip(tokens, hits, strict=True), 1):
+        history.append(token)
+        for key in (context, None):
+            assert history.survival[key, name, depth] == [hit, 1]
+    assert not history.pending
+    assert not slices
+
+
 def test_copy_feedback_matches_the_observed_paths():
     history = _History(frozenset({0}))
     tokens = [1, 8, 4, 0, 1, 7, 3, 1, 8, 4, 1, 7, 3] * 4
