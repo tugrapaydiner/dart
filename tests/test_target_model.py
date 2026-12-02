@@ -7,6 +7,9 @@ import pytest
 import torch
 from transformers.cache_utils import DynamicCache
 
+from dart.drafters.ar_draft import ARDrafter
+from dart.runtime.engine import DartEngine
+from dart.runtime.types import DecodeConfig
 from tests.conftest import build_tiny_target, random_prompt
 
 
@@ -30,6 +33,68 @@ def test_greedy_baseline_matches_hf_generate(tiny_target, seed, prompt_len, max_
     )
     theirs = hf_out[0, len(prompt):].tolist()
     assert ours == theirs
+
+
+@pytest.mark.parametrize("entry", ["target", "engine", "ar", "ar_lookup"])
+def test_wide_greedy_uses_indexed_max(tiny_target, monkeypatch, entry):
+    first = torch.zeros(32_000)
+    first[[7, 13]] = torch.inf
+    stop = torch.zeros_like(first)
+    stop[[2, 11]] = torch.nan
+    prefill, forward = tiny_target.prefill, tiny_target.forward_block
+    monkeypatch.setattr(tiny_target, "prefill", lambda *a, **kw: (prefill(*a, **kw)[0], first))
+
+    def next_row(state, tokens):
+        forward(state, tokens)
+        return stop.unsqueeze(0)
+
+    calls = []
+    maximum = torch.max
+
+    def record(row, *args, **kwargs):
+        if row.shape == first.shape:
+            calls.append(row.data_ptr())
+        return maximum(row, *args, **kwargs)
+
+    monkeypatch.setattr(tiny_target, "forward_block", next_row)
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 1)
+    monkeypatch.setattr(torch, "max", record)
+    if entry == "engine":
+        with DartEngine(tiny_target) as engine:
+            assert engine.generate([5], DecodeConfig(max_new_tokens=1)).token_ids == [7]
+        assert calls == [first.data_ptr()]
+    else:
+        generate = tiny_target.greedy_generate
+        if entry.startswith("ar"):
+            generate = ARDrafter(tiny_target, lookup_tokens=4 if entry == "ar_lookup" else 0).propose
+        assert generate([5], 4) == [7, 2]
+        assert calls == [first.data_ptr(), stop.data_ptr()]
+
+
+@pytest.mark.parametrize("layout", ["small", "matrix", "strided", "float64", "threads", "subclass"])
+def test_wide_greedy_preserves_fallback(tiny_target, monkeypatch, layout):
+    class CustomScores(torch.Tensor):
+        def argmax(self):
+            return torch.tensor(11)
+
+    row = torch.arange(32_000, dtype=torch.float32)
+    if layout == "small":
+        row = row[:-1]
+    elif layout == "matrix":
+        row = row.repeat(2, 1)
+    elif layout == "strided":
+        row = row.repeat_interleave(2)[::2]
+    elif layout == "float64":
+        row = row.double()
+    elif layout == "subclass":
+        row = row.as_subclass(CustomScores)
+    target_id, engine_id = int(row.argmax()), int(torch.argmax(row))
+    monkeypatch.setattr(tiny_target, "prefill", lambda *args, **kwargs: (None, row))
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 2 if layout == "threads" else 1)
+    monkeypatch.setattr(torch, "max", lambda *args, **kwargs: pytest.fail("unexpected indexed reduction"))
+    assert tiny_target.greedy_generate([5], 1) == [target_id]
+    with DartEngine(tiny_target) as engine:
+        assert engine.generate([5], DecodeConfig(max_new_tokens=1)).token_ids == [engine_id]
 
 
 def test_crop_restores_exact_state(tiny_target):

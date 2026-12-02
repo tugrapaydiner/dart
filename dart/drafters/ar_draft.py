@@ -38,6 +38,7 @@ from dart.models.target import (
     TargetState,
     _greedy_rollout,
     _greedy_step,
+    _greedy_token,
     _native_method,
 )
 from dart.runtime.types import VerifyResult
@@ -228,7 +229,7 @@ class ARDrafter:
         return self._rollout(committed, max_tokens, sampling=True)
 
     def _lookup_rollout(self, committed: list[int], logits: Tensor, limit: int) -> list[int]:
-        history = committed + [int(logits.argmax().item())]
+        history = committed + [_greedy_token(logits)]
         end = len(committed) + limit
         width = self.lookup_tokens
         block = getattr(self.dm, "max_block_tokens", None)

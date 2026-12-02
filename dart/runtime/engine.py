@@ -38,7 +38,12 @@ from dart.drafters.base import Drafter, NullDrafter
 from dart.drafters.compressed_kv import CompressedKVDrafter
 from dart.kv.prefetch import SyncPrefetcher, ThreadPrefetcher
 from dart.kv.residency import ResidencyStats, move_cache
-from dart.models.target import TargetModel, _native_method, prefill_for_generation
+from dart.models.target import (
+    TargetModel,
+    _greedy_token,
+    _native_method,
+    prefill_for_generation,
+)
 from dart.runtime.metrics import (
     DecodeMetrics,
     TraceLogger,
@@ -501,7 +506,7 @@ class DartEngine:
             probs = _softmax_with_temperature(logits, config.temperature)
             first = int(torch.multinomial(probs, 1, generator=generator).item())
         else:
-            first = int(torch.argmax(logits).item())
+            first = _greedy_token(logits, torch.argmax)
 
         generated: list[int] = [first]
         pending_block: list[int] = [first]
