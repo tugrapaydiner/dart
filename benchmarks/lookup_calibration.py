@@ -39,14 +39,14 @@ def _calibration_shapes(draft, block_rows, reference, block_accepts, outcome):
     return arms
 
 
-def _prepare_prefix(target, prompt_ids, matches, minimum_tokens):
+def _prepare_prefix(target, prompt_ids, matches, *, minimum_tokens, max_block_rows):
     config = target.model.config
     if getattr(target, "uses_replay_cache", False) or config._attn_implementation != "eager":
         raise ValueError("lookup calibration requires eager attention")
-    max_block_rows = 9  # The pending token and eight drafts form the longest path.
     limit = min(1024, config.max_position_embeddings)
     if not isinstance(prompt_ids, Sequence) or not 1 <= len(prompt_ids) <= limit - max_block_rows:
-        raise ValueError(f"provide a nonempty prompt with {max_block_rows} free context positions")
+        unit = "position" if max_block_rows == 1 else "positions"
+        raise ValueError(f"provide a nonempty prompt with {max_block_rows} free context {unit}")
     if any(type(token) is not int or not 0 <= token < config.vocab_size for token in prompt_ids):
         raise ValueError("prompt tokens must be integer IDs in the target vocabulary")
     eligible = [token for token in range(config.vocab_size) if token not in target.eos_token_ids]
@@ -107,7 +107,8 @@ def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repe
     accepting = int(outcome != "reject")
     if block_accepts is None:
         block_accepts = accepting
-    state, pending, reference, eligible = _prepare_prefix(target, prompt_ids, max(block_accepts, accepting), 15)
+    state, pending, reference, eligible = _prepare_prefix(target, prompt_ids, max(block_accepts, accepting),
+                                                           minimum_tokens=15, max_block_rows=9)
     candidates = [token for token in eligible if token != reference[0]]
     if outcome == "reject" and len(candidates) < 15:
         raise ValueError("lookup calibration needs 15 draft tokens distinct from the correction")
@@ -122,17 +123,24 @@ def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repe
 
 @torch.inference_mode()
 def measure_block_outcomes(target: TargetModel, prompt_ids: Sequence[int], *, repeats: int = 3,
-                           seed: int = 17) -> dict[int, dict[int, float]]:
-    """Measure median verifier milliseconds by input rows (1–9) and accepted draft tokens (0–8)."""
+                           seed: int = 17, max_drafts: int = 8) -> dict[int, dict[int, float]]:
+    """Measure verifier milliseconds at each width and accepted depth through max_drafts (0–15)."""
     _validate_options(repeats, seed, None)
-    state, pending, reference, eligible = _prepare_prefix(target, prompt_ids, 8, 2)
+    if type(max_drafts) is not int or not 0 <= max_drafts <= 15:
+        raise ValueError("max_drafts must be an integer from 0 to 15")
+    state, pending, reference, eligible = _prepare_prefix(
+        target, prompt_ids, max_drafts, minimum_tokens=2 if max_drafts else 1, max_block_rows=max_drafts + 1,
+    )
     rng = Random(seed)
-    first, second = rng.sample(eligible, 2)
+    distractors = rng.sample(eligible, 2) if max_drafts else ()
     arms = []
-    for hits in range(9):
-        wrong = second if first == reference[hits] else first
-        path = reference[:hits] + [wrong] * (8 - hits)
-        for depth in range(hits, 9):
+    for hits in range(max_drafts + 1):
+        path = reference[:hits]
+        if hits < max_drafts:
+            first, second = distractors
+            wrong = second if first == reference[hits] else first
+            path.extend([wrong] * (max_drafts - hits))
+        for depth in range(hits, max_drafts + 1):
             arms.append(("block_outcomes", DraftTree.chain(path[:depth]), hits, reference[:hits + 1]))
     costs = {}
     for (_, rows, hits), ms in _measure(target, state, pending, arms, repeats, rng, paired=True).items():
@@ -146,6 +154,9 @@ def run(args) -> int:
 
     _validate_options(args.repeats, args.seed, args.block_accepts)
     block_outcomes = getattr(args, "block_outcomes", False)
+    max_drafts = getattr(args, "max_block_drafts", None)
+    if max_drafts is not None and not block_outcomes:
+        raise ValueError("--max-block-drafts requires --block-outcomes")
     if block_outcomes and (args.outcome != "reject" or args.block_accepts is not None):
         raise ValueError("--block-outcomes measures every block depth. Leave --outcome at reject and omit --block-accepts.")
     output = Path(args.out)
@@ -158,9 +169,11 @@ def run(args) -> int:
         prompt_ids = engine.target.tokenizer.encode(text, add_special_tokens=True, truncation=False)
         start = perf_counter()
         if block_outcomes:
-            surface = measure_block_outcomes(engine.target, prompt_ids, repeats=args.repeats, seed=args.seed)
+            surface = measure_block_outcomes(engine.target, prompt_ids, repeats=args.repeats, seed=args.seed,
+                                             max_drafts=8 if max_drafts is None else max_drafts)
             costs = {"block_outcomes": surface}
-            description = "45 block outcomes"
+            count = sum(map(len, surface.values()))
+            description = "1 block outcome" if count == 1 else f"{count} block outcomes"
         else:
             costs = measure_lookup_costs(engine.target, prompt_ids, repeats=args.repeats, seed=args.seed,
                                          outcome=args.outcome, block_accepts=args.block_accepts)

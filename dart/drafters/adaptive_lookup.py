@@ -50,7 +50,7 @@ def lookup_cost_tables(tables: Mapping | None) -> dict[str, dict]:
             raise ValueError("block_outcomes must map row counts to accepted-depth costs")
         outcomes = {}
         for key, entries in supplied.items():
-            rows = _row_count(key, 1, 9)
+            rows = _row_count(key, 1, 16)
             if rows in outcomes:
                 raise ValueError(f"duplicate block outcomes for {rows} rows")
             curve = _costs(entries, 0, rows - 1)

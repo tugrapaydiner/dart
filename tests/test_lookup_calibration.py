@@ -372,3 +372,47 @@ def test_block_outcomes_check_the_last_accepted_row(inputs, monkeypatch, capsys)
     with pytest.raises(SystemExit) as error:
         cli.main([*args, "--block-outcomes", "--repeats", "1"])
     assert error.value.code == 2 and not out.exists() and "disagreed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("depth,expected", [(0, "1 block outcome"), (3, "10 block outcomes"), (15, "136 block outcomes")])
+def test_block_calibration_depth_command(inputs, monkeypatch, capsys, depth, expected):
+    args, out, _ = inputs
+    monkeypatch.setattr(TargetModel, "_collect_eos_ids", lambda self: frozenset())
+    assert cli.main([*args, "--block-outcomes", "--max-block-drafts", str(depth), "--repeats", "1"]) == 0
+    payload = json.loads(out.read_text())
+    costs = supra_config(args[2], policy="adaptive_lookup", lookup_costs=payload)["lanes"]["adaptive_lookup"]
+    assert set(costs["block_outcomes"]) == set(range(1, depth + 2))
+    for rows, curve in costs["block_outcomes"].items():
+        assert set(curve) == set(range(rows)) and all(value > 0 for value in curve.values())
+    assert f"Measured {expected} at" in capsys.readouterr().out
+
+
+def test_block_calibration_depth_uses_remaining_context(monkeypatch):
+    from benchmarks.lookup_calibration import measure_block_outcomes
+
+    target = build_tiny_target()
+    target.model.config.max_position_embeddings = 12
+    target.eos_token_ids = frozenset(range(1, target.model.config.vocab_size))
+    target.model.lm_head.weight.detach().zero_()
+    assert set(measure_block_outcomes(target, [0] * 11, max_drafts=0, repeats=1)) == {1}
+    monkeypatch.setattr(target, "prefill", lambda *a: pytest.fail("unexpected prefill"))
+    with pytest.raises(ValueError, match="2 free context positions"):
+        measure_block_outcomes(target, [0] * 11, max_drafts=1)
+
+
+@pytest.mark.parametrize("depth", [-1, 16, True, 3.5])
+def test_block_calibration_depth_rejects_invalid_limits(monkeypatch, depth):
+    from benchmarks.lookup_calibration import measure_block_outcomes
+
+    target = build_tiny_target()
+    monkeypatch.setattr(target, "prefill", lambda *a: pytest.fail("unexpected prefill"))
+    with pytest.raises(ValueError, match="max_drafts"):
+        measure_block_outcomes(target, [0], max_drafts=depth)
+
+
+def test_block_calibration_depth_requires_outcome_sweep(inputs, capsys):
+    args, out, loaded = inputs
+    with pytest.raises(SystemExit) as error:
+        cli.main([*args, "--max-block-drafts", "4"])
+    assert error.value.code == 2 and not loaded and not out.exists()
+    assert "requires --block-outcomes" in capsys.readouterr().err
