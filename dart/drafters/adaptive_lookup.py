@@ -76,6 +76,7 @@ class _History:
         self.root_hits = [0] * _MAX_ROOTS
         self.root_trials = 0
         self.survival = defaultdict(lambda: [0, 0])
+        self._copy_survival: list[float] = []
         self.pending = []
         self.context = (0, False)
         self.copies = {}
@@ -172,6 +173,7 @@ class _History:
                 yield name, 1, min(width, available), ()  # Each root is one node.
 
     def append(self, token: int) -> None:
+        self._copy_survival.clear()  # The new observation changes the copy odds.
         if type(token) is not int:
             self._indexable = False  # Some scalar IDs compare by value and hash by identity.
         if not self.context[0] and self.roots:
@@ -205,15 +207,16 @@ class _History:
             hits = sum(self.root_hits[:_ROOT_WIDTHS[name]])
             trials = self.root_trials + 1
             prior = (hits + 0.5) / trials
-            yield (hits + prior) / trials
-            return
-        survival = 1.0
-        for step in range(1, depth + 1):
+            return ((hits + prior) / trials,)
+        curve = self._copy_survival if name == "copy" else []
+        survival = curve[-1] if curve else 1.0
+        for step in range(len(curve) + 1, depth + 1):
             hits, seen = self.survival.get((None, name, step), (0, 0))
             prior = (hits + 0.5) / (seen + 1)
             hits, seen = self.survival.get((self.context, name, step), (0, 0))
             survival *= (hits + prior) / (seen + 1)
-            yield survival
+            curve.append(survival)
+        return curve[:depth]
 
     def expected_advance(self, name, depth):
         advance = 1.0

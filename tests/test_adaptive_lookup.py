@@ -1,4 +1,4 @@
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -365,3 +365,33 @@ def test_prices_intermediate_copy_lengths(width, outcomes):
     assert drafter.propose_tree(history, 8) == DraftTree.chain(path[:width])
     assert drafter.propose(history, width - 1) == []
     assert drafter.propose_tree(history, 8, max_nodes=width - 1) == DraftTree.chain([])
+
+
+@pytest.mark.parametrize("outcomes", [False, True])
+def test_copy_survival_reads_each_priced_step_once(outcomes):
+    costs = {1: 8, 3: 4, 6: 2, 9: 1}
+    grid = {rows: {hits: cost + hits / 64 for hits in range(rows)} for rows, cost in costs.items()}
+    drafter = AdaptiveLookupDrafter(block_outcomes=grid) if outcomes else AdaptiveLookupDrafter(costs)
+    path = list(range(10, 18))
+    tokens = [3, *path, 3]
+    reads = []
+
+    class Feedback(defaultdict):
+        def get(self, key, default=None):
+            if key[:2] == (None, "copy"):
+                reads.append(key[2])
+            return super().get(key, default)
+
+    drafter.after_prefill()
+    drafter.propose(tokens[:1], 1)
+    history = drafter._request.history
+    history.survival = Feedback(history.survival.default_factory, history.survival)
+    assert drafter.propose_tree(tokens, 8, max_nodes=5) == DraftTree.chain(path[:5])
+    assert reads == list(range(1, 6))
+    assert drafter.propose(tokens, 8) == path
+    assert reads == list(range(1, 9))
+
+    reads.clear()
+    assert drafter.propose([*tokens, path[0]], 5) == path[1:6]
+    assert reads == list(range(1, 6))  # The newly confirmed token changes the estimates.
+    drafter.finish_request()
