@@ -44,8 +44,11 @@ def _parser() -> argparse.ArgumentParser:
                           help="measure block timings by row count and accepted draft length")
     geometry.add_argument("--tree-parents", nargs="+", type=int, metavar="P",
                           help="price greedy and one packed tree using parent indices (-1 for roots)")
-    calibrate.add_argument("--tree-row", type=int, metavar="N",
-                           help="final row to retain with --tree-parents (0 for a miss, 1 for the first node)")
+    stop = calibrate.add_mutually_exclusive_group()
+    stop.add_argument("--tree-row", type=int, metavar="N",
+                      help="final row to retain with --tree-parents (0 for a miss, 1 for the first node)")
+    stop.add_argument("--tree-outcomes", action="store_true",
+                      help="measure every stopping row for --tree-parents and group costs by accepted depth")
     calibrate.add_argument("--tree-layout-only", action="store_true",
                            help="apply the measured tree price only to the supplied parent layout")
     lengths = calibrate.add_mutually_exclusive_group()

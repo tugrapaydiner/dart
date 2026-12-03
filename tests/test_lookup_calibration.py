@@ -164,10 +164,69 @@ def test_selected_tree_cli_writes_a_lookup_table(inputs, capsys):
     assert loaded == [preset["target"]] and "row 3" in capsys.readouterr().out
 
 
+def test_tree_outcome_sweep_visits_each_row_once_per_pass(monkeypatch):
+    from benchmarks import lookup_calibration as calib
+
+    target = build_tiny_target()
+    target.model.lm_head.weight.detach().zero_()
+    target.eos_token_ids = frozenset()
+    parents = [-1, 0, 0, -1, 3, 4]
+    depths = [0, 1, 2, 2, 1, 2, 3]
+    seen = Counter()
+    prefill, verify, measure = target.prefill, calib.verify_tree_greedy, calib._measure
+
+    def fill(ids):
+        seen["prefill"] += 1
+        return prefill(ids)
+
+    def check(model, state, pending, tree, **kwargs):
+        assert state.seq_len == 3
+        result = verify(model, state, pending, tree, **kwargs)
+        if len(tree):
+            row = result.hidden_index
+            assert tree.parent == parents and len(set(zip(parents, tree.tokens))) == len(tree)
+            assert result.committed == [0] * (depths[row] + 1)
+            seen[row] += 1
+        else:
+            seen["greedy"] += 1
+        return result
+
+    def prices(*args, **kwargs):
+        return {key: 10 + key[2] for key in measure(*args, **kwargs)}
+
+    monkeypatch.setattr(target, "prefill", fill)
+    monkeypatch.setattr(calib, "verify_tree_greedy", check)
+    monkeypatch.setattr(calib, "_measure", prices)
+    table = calib.measure_tree_costs(target, [5, 4, 6], parents, retained_row=None, repeats=1)
+    assert seen == {"prefill": 1, "greedy": 2, **dict.fromkeys(range(7), 2)}
+    assert table == {"block_costs": {1: 10}, "tree_costs": {},
+                     "tree_layouts": [{"parents": parents, "outcomes": {0: 10, 1: 12.5, 2: 40 / 3, 3: 16}}]}
+
+
+def test_tree_outcome_sweep_cli_writes_usable_depth_prices(inputs):
+    args, out, loaded = inputs
+    assert cli.main([*args, "--tree-parents", "-1", "0", "0", "--tree-outcomes", "--repeats", "1"]) == 0
+    table = json.loads(out.read_text())
+    layout, = table["tree_layouts"]
+    assert layout["parents"] == [-1, 0, 0] and set(layout["outcomes"]) == {"0", "1", "2"}
+    assert all(price > 0 for price in layout["outcomes"].values())
+    preset = supra_config(args[2], policy="adaptive_lookup", lookup_costs=table)
+    assert loaded == [preset["target"]] and not table["tree_costs"]
+
+
+def test_tree_outcome_sweep_cli_requires_tree_parents(inputs, capsys):
+    args, out, loaded = inputs
+    with pytest.raises(SystemExit):
+        cli.main([*args, "--tree-outcomes"])
+    assert "--tree-outcomes requires --tree-parents" in capsys.readouterr().err
+    assert not loaded and not out.exists()
+
+
 @pytest.mark.parametrize("flags", [
     ["--tree-row", "1"], ["--tree-parents", "-1", "0"], ["--tree-parents", "-1", "-1", "--tree-row", "3"],
     ["--tree-parents", "-1", "-1", "--block-outcomes"], ["--tree-parents", "-1", "-1", "--block-accepts", "1"],
     ["--tree-parents", "-1", "-1", "--outcome", "accept-first"],
+    ["--tree-parents", "-1", "-1", "--tree-outcomes", "--tree-row", "1"],
 ])
 def test_selected_tree_cli_checks_options_before_loading(inputs, flags):
     args, out, loaded = inputs
