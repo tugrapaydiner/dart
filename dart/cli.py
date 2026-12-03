@@ -42,8 +42,8 @@ def _parser() -> argparse.ArgumentParser:
     geometry = calibrate.add_mutually_exclusive_group()
     geometry.add_argument("--block-outcomes", action="store_true",
                           help="measure block timings by row count and accepted draft length")
-    geometry.add_argument("--tree-parents", nargs="+", type=int, metavar="P",
-                          help="price greedy and one packed tree using parent indices (-1 for roots)")
+    geometry.add_argument("--tree-parents", action="append", nargs="+", type=int, metavar="P",
+                          help="price a packed tree using parent indices (-1 for roots). Repeat for multiple layouts")
     stop = calibrate.add_mutually_exclusive_group()
     stop.add_argument("--tree-row", type=int, metavar="N",
                       help="final row to retain with --tree-parents (0 for a miss, 1 for the first node)")

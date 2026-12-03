@@ -203,6 +203,72 @@ def test_tree_outcome_sweep_visits_each_row_once_per_pass(monkeypatch):
                      "tree_layouts": [{"parents": parents, "outcomes": {0: 10, 1: 12.5, 2: 40 / 3, 3: 16}}]}
 
 
+@pytest.mark.parametrize("row", [1, None])
+def test_joint_tree_layouts_keep_prices_and_share_prefill(monkeypatch, row):
+    from benchmarks import lookup_calibration as calib
+
+    target = build_tiny_target()
+    target.model.lm_head.weight.detach().zero_()
+    target.eos_token_ids = frozenset()
+    layouts = [[-1, -1, -1], [-1, 0, 0]]
+    fills, visits, clock = [], [], [0]
+    prefill, verify = target.prefill, calib.verify_tree_greedy
+
+    def fill(ids):
+        fills.append(list(ids))
+        return prefill(ids)
+
+    def check(model, state, pending, tree, **kwargs):
+        assert state.seq_len == 3
+        result = verify(model, state, pending, tree, **kwargs)
+        slot = result.hidden_index
+        base = 10 * (1 + layouts.index(tree.parent)) if len(tree) else 1
+        clock[0] += base + slot
+        visits.append((tuple(tree.parent), slot))
+        return result
+
+    monkeypatch.setattr(target, "prefill", fill)
+    monkeypatch.setattr(calib, "verify_tree_greedy", check)
+    monkeypatch.setattr(calib, "perf_counter", lambda: clock[0] / 1000)
+    table = calib.measure_tree_layouts(target, [5, 4, 6], [*layouts, layouts[0]],
+                                       retained_row=row, repeats=2, seed=3)
+    rows = range(4) if row is None else [row]
+    wanted = [(tuple(parents), slot) for parents in layouts for slot in rows]
+    wanted.append(((), 0))  # One greedy control per pass.
+    n = len(wanted)
+    assert fills == [[5, 4, 6]] and Counter(visits) == Counter(wanted * 3)
+    assert visits[n:2 * n] == visits[2 * n:][::-1]
+    assert table["block_costs"] == pytest.approx({1: 1}) and table["tree_costs"] == {}
+    first, second = table["tree_layouts"]
+    assert [first["parents"], second["parents"]] == layouts
+    if row is None:
+        assert first["outcomes"] == pytest.approx({0: 10, 1: 12})
+        assert second["outcomes"] == pytest.approx({0: 20, 1: 21, 2: 22.5})
+    else:
+        assert [first["cost"], second["cost"]] == pytest.approx([11, 21])
+
+
+@pytest.mark.parametrize("flag,price", [(["--tree-outcomes"], "outcomes"), (["--tree-row", "1"], "cost")])
+def test_joint_tree_layouts_cli_preserves_same_width_geometries(inputs, flag, price):
+    args, out, loaded = inputs
+    layouts = [[-1, -1, -1], [-1, 0, 0]]
+    for parents in layouts:
+        args.extend(["--tree-parents", *map(str, parents)])
+    assert cli.main([*args, *flag, "--repeats", "1"]) == 0
+    table = json.loads(out.read_text())
+    assert table["tree_costs"] == {} and [e["parents"] for e in table["tree_layouts"]] == layouts
+    assert all(price in e for e in table["tree_layouts"])
+    assert loaded == [supra_config(args[2], policy="adaptive_lookup", lookup_costs=table)["target"]]
+
+
+@pytest.mark.parametrize("bad", [["-1", "0"], ["-1", "2", "0"]])
+def test_joint_tree_layouts_cli_checks_earlier_flags(inputs, bad):
+    args, out, loaded = inputs
+    with pytest.raises(SystemExit) as error:
+        cli.main([*args, "--tree-parents", *bad, "--tree-parents", "-1", "-1", "--repeats", "1"])
+    assert error.value.code == 2 and not loaded and not out.exists()
+
+
 def test_tree_outcome_sweep_cli_writes_usable_depth_prices(inputs):
     args, out, loaded = inputs
     assert cli.main([*args, "--tree-parents", "-1", "0", "0", "--tree-outcomes", "--repeats", "1"]) == 0

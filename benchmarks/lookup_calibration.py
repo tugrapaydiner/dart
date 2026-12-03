@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from random import Random
@@ -136,32 +137,23 @@ def _tree_layout(parents, row):
     return tree, path[::-1]
 
 
-@torch.inference_mode()
-def measure_tree_costs(target: TargetModel, prompt_ids: Sequence[int], parents: Sequence[int], *,
-                       retained_row: int | None = 0, repeats: int = 3, seed: int = 17, layout_only: bool = False) -> dict:
-    """Price greedy and one packed tree at a chosen final row. Row zero rejects every root.
+def _selected_trees(layouts, retained_row):
+    if not isinstance(layouts, Sequence) or isinstance(layouts, (str, bytes)) or not layouts:
+        raise ValueError("provide at least one packed tree layout")
+    trees = {}
+    for parents in layouts:
+        tree, path = _tree_layout(parents, 0 if retained_row is None else retained_row)
+        trees.setdefault(tuple(tree.parent), (tree, path))
+    return trees
 
-    By default the tree price is keyed by row count. Set layout_only to require the same packed parents.
-    Pass retained_row=None to measure every stopping row and return the mean row price
-    at each accepted depth for the exact layout.
-    """
-    _validate_options(repeats, seed, None)
-    if type(layout_only) is not bool:
-        raise ValueError("layout_only must be a boolean")
-    tree, path = _tree_layout(parents, 0 if retained_row is None else retained_row)
+
+def _tree_arms(parents, tree, path, retained_row, reference, pool):
+    children = {}
+    for node, parent in enumerate(parents):
+        children.setdefault(parent, []).append(node)
     stops = [(tree, path)]
     if retained_row is None:
-        stops.extend(_tree_layout(tree.parent, row) for row in range(1, len(tree) + 1))
-    children = {}
-    for node, parent in enumerate(tree.parent):
-        children.setdefault(parent, []).append(node)
-    width = max(map(len, children.values()))
-    state, pending, reference, eligible = _prepare_prefix(
-        target, prompt_ids, max(len(path) for _, path in stops), minimum_tokens=width, max_block_rows=max(tree.depths) + 2,
-    )
-    rng = Random(seed)
-    pool = rng.sample(eligible, min(len(eligible), width + 1))
-    arms = [("block_costs", DraftTree.chain([]), 0, reference[:1])]
+        stops.extend(_tree_layout(parents, row) for row in range(1, len(tree) + 1))
     for candidate, path in stops:
         expected = reference[:len(path) + 1]
         following = dict(zip([-1, *path], expected, strict=True))
@@ -174,18 +166,58 @@ def measure_tree_costs(target: TargetModel, prompt_ids: Sequence[int], parents: 
                     raise ValueError("too few distinct nonterminal tokens for the requested sibling outcome")
                 candidate.tokens[node] = token
         row = path[-1] + 1 if path else 0
-        arms.append(("tree_costs", candidate, row, expected))
+        yield parents, candidate, row, expected
+
+
+@torch.inference_mode()
+def measure_tree_layouts(target: TargetModel, prompt_ids: Sequence[int], layouts: Sequence[Sequence[int]], *,
+                         retained_row: int | None = 0, repeats: int = 3, seed: int = 17) -> dict:
+    """Measure exact packed layouts in one sweep with a shared prompt and greedy control.
+
+    Row zero rejects every root. With retained_row=None, measure every stopping row
+    and return the mean of the row medians at each accepted depth for each layout.
+    """
+    _validate_options(repeats, seed, None)
+    trees = _selected_trees(layouts, retained_row)
+    max_depth = max(max(tree.depths) + 1 for tree, _ in trees.values())
+    matches = max_depth if retained_row is None else max(len(path) for _, path in trees.values())
+    width = max(max(Counter(parents).values()) for parents in trees)
+    state, pending, reference, eligible = _prepare_prefix(
+        target, prompt_ids, matches, minimum_tokens=width, max_block_rows=max_depth + 1,
+    )
+    rng = Random(seed)
+    pool = rng.sample(eligible, min(len(eligible), width + 1))
+    arms = [((), DraftTree.chain([]), 0, reference[:1])]
+    for parents, (tree, path) in trees.items():
+        arms.extend(_tree_arms(parents, tree, path, retained_row, reference, pool))
     samples = _measure(target, state, pending, arms, repeats, rng, paired=True)
-    if retained_row is None:
-        depths = [0, *(d + 1 for d in tree.depths)]
-        by_depth = {}
-        for row, depth in enumerate(depths):
-            by_depth.setdefault(depth, []).append(samples["tree_costs", len(tree) + 1, row])
-        layout = {"parents": tree.parent, "outcomes": {d: mean(prices) for d, prices in by_depth.items()}}
-        return lookup_cost_tables({"block_costs": {1: samples["block_costs", 1, 0]}, "tree_layouts": [layout]})
-    costs = _lookup_table(samples)
-    if layout_only:
-        costs["tree_layouts"] = [{"parents": tree.parent, "cost": costs["tree_costs"].pop(len(tree) + 1)}]
+
+    prices = []
+    for parents, (tree, _) in trees.items():
+        rows = len(tree) + 1
+        if retained_row is None:
+            by_depth = {}
+            for row, depth in enumerate([0, *(d + 1 for d in tree.depths)]):
+                by_depth.setdefault(depth, []).append(samples[parents, rows, row])
+            prices.append({"parents": tree.parent, "outcomes": {d: mean(v) for d, v in by_depth.items()}})
+        else:
+            prices.append({"parents": tree.parent, "cost": samples[parents, rows, retained_row]})
+    return lookup_cost_tables({"block_costs": {1: samples[(), 1, 0]}, "tree_layouts": prices})
+
+
+@torch.inference_mode()
+def measure_tree_costs(target: TargetModel, prompt_ids: Sequence[int], parents: Sequence[int], *,
+                       retained_row: int | None = 0, repeats: int = 3, seed: int = 17, layout_only: bool = False) -> dict:
+    """Measure a single tree. A selected row gives a row-count price unless layout_only is set.
+
+    With retained_row=None, return accepted-depth prices for the exact packed parents.
+    """
+    if type(layout_only) is not bool:
+        raise ValueError("layout_only must be a boolean")
+    costs = measure_tree_layouts(target, prompt_ids, [parents], retained_row=retained_row, repeats=repeats, seed=seed)
+    if retained_row is not None and not layout_only:
+        layout, = costs.pop("tree_layouts")
+        costs["tree_costs"][len(layout["parents"]) + 1] = layout["cost"]
     return costs
 
 
@@ -243,24 +275,26 @@ def run(args) -> int:
 
     _validate_options(args.repeats, args.seed, args.block_accepts)
     block_outcomes = getattr(args, "block_outcomes", False)
-    parents = getattr(args, "tree_parents", None)
+    layouts = getattr(args, "tree_parents", None)
     row = getattr(args, "tree_row", None)
     tree_outcomes = getattr(args, "tree_outcomes", False)
     layout_only = getattr(args, "tree_layout_only", False)
-    if layout_only and parents is None:
+    if layout_only and layouts is None:
         raise ValueError("--tree-layout-only requires --tree-parents")
-    if row is not None and parents is None:
+    if row is not None and layouts is None:
         raise ValueError("--tree-row requires --tree-parents")
-    if tree_outcomes and parents is None:
+    if tree_outcomes and layouts is None:
         raise ValueError("--tree-outcomes requires --tree-parents")
-    if parents is not None:
+    if layouts is not None:
         if block_outcomes or args.outcome != "reject" or args.block_accepts is not None:
             raise ValueError("--tree-parents takes --tree-row or --tree-outcomes to select its outcomes")
         if tree_outcomes and row is not None:
             raise ValueError("choose either --tree-row or --tree-outcomes")
         if row is None and not tree_outcomes:
             row = 0
-        _tree_layout(parents, 0 if row is None else row)
+        if layouts and isinstance(layouts[0], int):
+            layouts = [layouts]  # Older argument namespaces contain one flat list.
+        layouts = list(_selected_trees(layouts, row))
     max_drafts = getattr(args, "max_block_drafts", None)
     draft_lengths = getattr(args, "block_draft_lengths", None)
     if draft_lengths is not None and not block_outcomes:
@@ -278,11 +312,16 @@ def run(args) -> int:
     with build_engine(config) as engine:
         prompt_ids = engine.target.tokenizer.encode(text, add_special_tokens=True, truncation=False)
         start = perf_counter()
-        if parents is not None:
-            costs = measure_tree_costs(engine.target, prompt_ids, parents, retained_row=row,
-                                       repeats=args.repeats, seed=args.seed, layout_only=layout_only)
+        if layouts is not None:
             outcome = "at every stopping row" if tree_outcomes else f"at row {row}"
-            description = f"greedy and a {len(parents)}-node tree {outcome}"
+            if len(layouts) == 1:
+                costs = measure_tree_costs(engine.target, prompt_ids, layouts[0], retained_row=row,
+                                           repeats=args.repeats, seed=args.seed, layout_only=layout_only)
+                description = f"greedy and a {len(layouts[0])}-node tree {outcome}"
+            else:
+                costs = measure_tree_layouts(engine.target, prompt_ids, layouts, retained_row=row,
+                                             repeats=args.repeats, seed=args.seed)
+                description = f"greedy and {len(layouts)} packed tree layouts {outcome}"
         elif block_outcomes:
             surface = measure_block_outcomes(engine.target, prompt_ids, repeats=args.repeats, seed=args.seed,
                                              max_drafts=max_drafts, draft_lengths=draft_lengths)
