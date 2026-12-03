@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import sys
 
+import numpy as np
 import pytest
+import torch
 
-from benchmarks import run_bench
+from benchmarks import headroom, run_bench
 from benchmarks.headroom import PrecomputedDrafter, draft_budget, measure_headroom
 from dart.models.target import TargetModel
 from dart.runtime.engine import DartEngine
@@ -40,11 +42,21 @@ def test_draft_budget_uses_fastest_baseline_and_preserves_negative_room(perfect_
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("early_eos", [False, True])
-def test_headroom_replays_full_matches_including_eos(device, early_eos):
+def test_headroom_replays_full_matches_including_eos(device, early_eos, monkeypatch):
     target = TargetModel(build_tiny_target().model, device=device)
     prompts = [[7, 8, 9], [9, 8, 7]]
     if early_eos:
         target.eos_token_ids = frozenset(target.greedy_generate(p, 1)[0] for p in prompts)
+    softmax = torch.softmax
+    entropy_rows = 0
+
+    def count_softmax(scores, *args, **kwargs):
+        nonlocal entropy_rows
+        if scores.shape == (target.model.config.vocab_size,):
+            entropy_rows += 1
+        return softmax(scores, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "softmax", count_softmax)
     cfg = DecodeConfig(max_new_tokens=8, draft_len=4)
     with DartEngine(target) as engine:
         report = measure_headroom({
@@ -52,6 +64,7 @@ def test_headroom_replays_full_matches_including_eos(device, early_eos):
             "target_greedy": run_bench.build_target_method(target, 8),
             "target_only": lambda p: engine.generate(p, cfg),
         }, prompts, target, cfg, warmup=1, repeats=2)
+    assert entropy_rows == 0
     assert "not deployable" in report["scope"]
     assert len(report["timing"]["samples"]) == 16
     for index in range(2):
@@ -63,13 +76,101 @@ def test_headroom_replays_full_matches_including_eos(device, early_eos):
         assert report["budget"]["mean_proposal_rounds"] > 0
 
 
-def test_command_keeps_perfect_draft_out_of_deployable_results(monkeypatch, tmp_path):
+def test_paired_control_command_times_each_lane_once(monkeypatch, tmp_path):
+    batches = []
+    measure = run_bench.measure_methods
+
+    def counted(methods, *args, **kwargs):
+        batches.append(set(methods))
+        return measure(methods, *args, **kwargs)
+
+    monkeypatch.setattr(run_bench, "measure_methods", counted)
+    monkeypatch.setattr(headroom, "measure_methods", counted)
     monkeypatch.setattr(sys, "argv", [
         "run_bench", "--prompts", "1", "--max-new", "8", "--warmup", "1",
         "--repeats", "2", "--headroom", "--out", str(tmp_path), "--tag", "room",
     ])
     run_bench.main()
     report = json.loads((tmp_path / "room.json").read_text())
+    controls = {"hf_greedy", "target_greedy", "target_only", "ngram"}
+    combined = report["headroom"]["timing"]
+    assert batches == [controls | {"perfect_draft"}]
+    assert set(report["timing"]["summary"]) == controls
+    assert report["timing"]["samples"] == [row for row in combined["samples"] if row["method"] in controls]
+    assert len(combined["samples"]) == 2 * (len(controls) + 1)
+    fastest = min(controls, key=lambda name: combined["summary"][name]["mean_ms"])
+    assert report["headroom"]["budget"]["fastest_baseline"] == fastest
+    assert report["headroom"]["per_prompt"][0]["fastest_baseline"] == fastest
     assert "perfect_draft" not in report["timing"]["summary"]
     assert "perfect_draft" not in report["lanes"]
     assert "perfect_draft" in report["headroom"]["timing"]["summary"]
+
+
+def test_paired_control_budget_includes_crossing_draft_lanes():
+    latencies = {"hf_greedy": [16, 16], "target_only": [15, 15], "target_greedy": [12, 12],
+                 "copy": [3, 13], "other": [13, 5], "perfect_draft": [8, 10]}
+    samples = [{"method": name, "repeat": i, "latency_ms": value}
+               for name, values in latencies.items() for i, value in enumerate(values)]
+    budget = draft_budget(samples, [2], seed=3)
+    assert budget["fastest_baseline"] == "copy"
+    assert budget["extra_draft_ms_per_round"] == pytest.approx(-0.5)
+    draws = np.random.default_rng(3).integers(0, 2, size=(2000, 2))
+    room = []
+    for a, b in draws:
+        best = min((v[a] + v[b]) / 2 for name, v in latencies.items() if name != "perfect_draft")
+        ideal = latencies["perfect_draft"]
+        room.append(best - (ideal[a] + ideal[b]) / 2)
+    assert budget["ci95_extra_draft_ms_per_request"] == pytest.approx(np.quantile(room, [0.025, 0.975]))
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "wrong_prompt"])
+def test_paired_control_budget_requires_matching_samples(change):
+    samples = [{"method": name, "repeat": repeat, "prompt_index": prompt, "latency_ms": 3.0}
+               for name in [*headroom.BASELINES, "perfect_draft", "copy"]
+               for repeat in range(2) for prompt in range(2)]
+    if change == "missing":
+        samples.pop()
+    elif change == "duplicate":
+        samples.append(samples[-1])
+    else:
+        samples[-1]["prompt_index"] = 0
+    with pytest.raises(ValueError, match="paired"):
+        draft_budget(samples, [1, 1])
+
+
+def test_paired_control_rejects_reserved_name_before_generation():
+    methods = dict.fromkeys([*headroom.BASELINES, "perfect_draft"], lambda _: pytest.fail("unexpected call"))
+    with pytest.raises(ValueError, match="perfect_draft"):
+        measure_headroom(methods, [[1]], None, DecodeConfig(draft_len=2))
+
+
+@pytest.mark.parametrize("allowed", [[], ["ngram"]])
+def test_headroom_restricted_lanes_only_apply_to_controls(allowed):
+    target = build_tiny_target()
+    target.eos_token_ids = frozenset()
+    prompt = [7, 8, 9]
+    config = DecodeConfig(max_new_tokens=8, draft_len=4, allowed_lanes=allowed.copy())
+    continuation = target.greedy_generate(prompt, 8)
+    with DartEngine(target, PrecomputedDrafter(prompt, continuation)) as control:
+        def restricted(tokens):
+            result = control.generate(tokens, config)
+            assert all(r.n_draft_proposed == 0 for r in result.rounds)
+            return result
+
+        report = measure_headroom({
+            "hf_greedy": run_bench.build_hf_method(target, 8),
+            "target_greedy": run_bench.build_target_method(target, 8),
+            "target_only": restricted,
+        }, [prompt], target, config, warmup=1, repeats=2)
+
+    assert config.allowed_lanes == allowed
+    assert report["budget"]["mean_proposal_rounds"] == 2
+    assert report["per_prompt"][0]["extra_draft_ms_per_round"] is not None
+
+
+def test_headroom_restricted_lanes_validate_before_precomputing():
+    config = DecodeConfig(draft_len=2)
+    config.allowed_lanes = "ngram"
+    methods = dict.fromkeys(headroom.BASELINES, lambda _: pytest.fail("unexpected generation"))
+    with pytest.raises(ValueError, match="allowed_lanes"):
+        measure_headroom(methods, [[1]], None, config)

@@ -11,14 +11,19 @@ def local_model_path(model_path: str | Path) -> Path:
     return directory
 
 
-def supra_config(model_path: str | Path, device: str = "cpu", *, native_rms_norm: bool = False) -> dict:
-    """Local Supra-50M settings selected by full-output checks and timing pilots."""
+def supra_config(model_path: str | Path, device: str = "cpu", *, native_rms_norm: bool = False,
+                 policy: str = "fixed", lookup_costs: dict | None = None) -> dict:
+    """Build a local Supra-50M preset. Priced lookup uses eager attention and supplied row costs."""
     if not isinstance(device, str) or not re.fullmatch(r"cpu|cuda(?::(?:0|[1-9][0-9]*))?", device):
         raise ValueError("Supra presets support cpu or cuda")
     if type(native_rms_norm) is not bool:
         raise ValueError("native_rms_norm must be a boolean")
+    if policy not in ("fixed", "time", "cost_table", "adaptive_lookup"):
+        raise ValueError("policy must be fixed, time, cost_table or adaptive_lookup")
+    if lookup_costs is not None and policy != "adaptive_lookup":
+        raise ValueError("lookup costs require the adaptive_lookup policy")
     directory = local_model_path(model_path)
-    return {
+    config = {
         "threads": 1,
         "mode": "exact",
         "verifier": "block",
@@ -31,3 +36,16 @@ def supra_config(model_path: str | Path, device: str = "cpu", *, native_rms_norm
         "lanes": {"ngram": {"max_ngram": 4, "min_ngram": 1}},
         "decode": {"max_new_tokens": 32, "draft_len": 4},
     }
+    if policy == "adaptive_lookup":
+        from dart.drafters.adaptive_lookup import lookup_cost_tables
+
+        tables = lookup_cost_tables(lookup_costs)
+        config["lanes"] = {"adaptive_lookup": tables}
+        config["target"]["attn_implementation"] = "eager"
+        config["verifier"] = "tree"
+        config["decode"].update(draft_len=max(8, max(tables["block_costs"]) - 1), max_tree_nodes=15)
+    elif policy != "fixed":
+        config["scheduler"] = {"type": policy}
+    if policy == "cost_table":
+        config["scheduler"].update(draft_lengths=[2, 4, 8], verifiers=["block", "tree"])
+    return config
