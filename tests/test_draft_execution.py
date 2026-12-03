@@ -478,3 +478,101 @@ def test_block_sparse_retries_with_fresh_cache_after_failed_append(models, monke
     expected, _ = reference_proposals(reference, prompt[:4] + [21, 22], 2, False, None)
     assert lane.propose(prompt + [22], 2) == expected
     assert lane._state.seq_len == 6
+
+
+@contextmanager
+def draft_head_widths(target):
+    widths = []
+    linear = torch.nn.functional.linear
+
+    def record(inputs, weight, bias=None):
+        if weight is target.model.lm_head.weight:
+            widths.append(inputs.shape[-2])
+        return linear(inputs, weight, bias)
+
+    with patch.object(torch.nn.functional, "linear", record):
+        yield widths
+
+
+@pytest.mark.parametrize("block,expected", [(None, [1]), (2, [1, 1])])
+def test_catchup_scores_project_one_row_per_append(models, monkeypatch, block, expected):
+    target, reference = models
+    lane = ARDrafter(target)
+    prompt = [2, 5, 7, 9, 11, 13]
+    committed = prompt + [3, 4, 6, 8]
+    lane.propose(prompt, 1)
+    if block is not None:
+        monkeypatch.setattr(target, "max_block_tokens", block, raising=False)
+    with draft_head_widths(target) as widths:
+        tokens = lane.propose(committed, 1)
+
+    with torch.inference_mode():
+        native = reference(input_ids=torch.tensor([committed]), use_cache=True)
+    assert tokens == [int(native.logits[0, -1].argmax())]
+    assert widths == expected
+    assert lane._state.seq_len == len(committed)
+    for actual, other in zip(lane._state.cache.layers, native.past_key_values.layers, strict=True):
+        torch.testing.assert_close(actual.keys, other.keys)
+        torch.testing.assert_close(actual.values, other.values)
+
+
+def test_catchup_scores_sampling_keeps_whole_append(models):
+    target, reference = models
+    lane = ARDrafter(target, seed=57)
+    prompt = [2, 5, 7]
+    committed = prompt + [8, 11, 3]
+    lane.propose_with_probs(prompt, 1)
+    with draft_head_widths(target) as widths:
+        _, rows = lane.propose_with_probs(committed, 1)
+    with torch.inference_mode():
+        scores = reference(input_ids=torch.tensor([committed]), use_cache=True).logits[0, -1]
+    torch.testing.assert_close(rows[0], scores.softmax(-1), rtol=2e-5, atol=2e-6)
+    assert widths == [3]
+
+
+@pytest.mark.parametrize("override", ["head_hook", "model_hook", "head_class", "block", "sync"])
+def test_catchup_scores_preserve_custom_forwards(models, monkeypatch, override):
+    target, _ = models
+    lane = ARDrafter(target)
+    prompt = [2, 5, 7]
+    lane.propose(prompt, 1)
+    head = target.model.lm_head
+    if override in ("head_hook", "model_hook"):
+        module = head if override == "head_hook" else target.model
+        with module.register_forward_hook(lambda *_: None), draft_head_widths(target) as widths:
+            lane.propose(prompt + [3, 4, 6], 1)
+    else:
+        if override == "head_class":
+            forward = type(head).forward
+            monkeypatch.setattr(type(head), "forward", lambda self, x: forward(self, x))
+        elif override == "block":
+            forward = target.forward_block
+            monkeypatch.setattr(target, "forward_block", lambda state, ids: forward(state, ids))
+        else:
+            sync = lane._sync
+            monkeypatch.setattr(lane, "_sync", lambda history: sync(history))
+        with draft_head_widths(target) as widths:
+            lane.propose(prompt + [3, 4, 6], 1)
+    assert widths == [3]
+
+
+def test_catchup_scores_rebuild_after_a_failed_projection(models, monkeypatch):
+    target, reference = models
+    lane = ARDrafter(target)
+    prompt = [2, 5, 7]
+    committed = prompt + [3, 4, 6]
+    lane.propose(prompt, 1)
+    linear = torch.nn.functional.linear
+
+    def fail(inputs, weight, bias=None):
+        if weight is target.model.lm_head.weight and inputs.shape[-2] == 1:
+            raise RuntimeError("failed final row")
+        return linear(inputs, weight, bias)
+
+    with monkeypatch.context() as m:
+        m.setattr(torch.nn.functional, "linear", fail)
+        with pytest.raises(RuntimeError, match="failed final row"):
+            lane.propose(committed, 1)
+    assert lane._state is None
+    tokens, _ = reference_proposals(reference, committed, 1, False, None)
+    assert lane.propose(committed, 1) == tokens

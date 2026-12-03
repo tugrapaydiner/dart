@@ -194,8 +194,19 @@ class ARDrafter:
         limit = self.dm.context_limit
         return max_tokens if limit is None else min(max_tokens, limit - len(committed) + 1)
 
+    def _catchup_scores(self, tokens: list[int], last_row: bool) -> Tensor:
+        target = self.dm
+        if (last_row and len(tokens) > 1 and type(target) is TargetModel and not torch.is_autocast_enabled("cpu")
+                and _native_method(target.forward_block, target, _TARGET_BLOCK)
+                and self._verified_layers(self._state, self._state.seq_len, _AR_PROPOSE, _AR_CACHE)):
+            head = target.model.lm_head
+            if (type(head) is torch.nn.Linear and _native_method(head.forward, head, _LINEAR_FORWARD)
+                    and target.model._compiled_call_impl is None and head._compiled_call_impl is None):
+                return target._forward(self._state, target._ids(tokens), last_logits_only=True)[-1]
+        return target.forward_block(self._state, tokens)[-1]
+
     @torch.inference_mode()
-    def _sync(self, committed: list[int]) -> Tensor:
+    def _sync(self, committed: list[int], *, last_row: bool = False) -> Tensor:
         """Bring the draft cache up to ``committed``; return next-token logits."""
         delta = committed[len(self._processed):]
         width = getattr(self.dm, "max_block_tokens", len(delta))
@@ -208,9 +219,9 @@ class ARDrafter:
         if delta:
             try:
                 if overflow:
-                    self.dm.forward_block(self._state, delta[:width])  # Keep the longer cached prefix.
+                    self._catchup_scores(delta[:width], last_row)  # Keep the longer cached prefix.
                     delta = delta[width:]
-                return self.dm.forward_block(self._state, delta)[-1]
+                return self._catchup_scores(delta, last_row)
             except BaseException:
                 self.reset()  # A failed append may have changed the cache.
                 raise
@@ -262,7 +273,11 @@ class ARDrafter:
                 self._restore_inputs(committed)
             else:
                 self._retained = None
-            last_logits = self._sync(committed)
+            sync = self._sync
+            if not sampling and _native_method(sync, self, _AR_SYNC):
+                last_logits = sync(committed, last_row=True)
+            else:
+                last_logits = sync(committed)
             rows: list[Tensor] = []
             if sampling:
                 drafts: list[int] = []
@@ -294,6 +309,7 @@ class ARDrafter:
 
 
 _TARGET_BLOCK = TargetModel.forward_block
+_LINEAR_FORWARD = torch.nn.Linear.forward
 _TARGET_CROP = TargetModel.crop
 _TARGET_RUN = TargetModel._run_model
 _AR_PROPOSE = ARDrafter.propose
