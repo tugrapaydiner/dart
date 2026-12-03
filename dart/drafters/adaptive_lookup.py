@@ -50,6 +50,19 @@ def _costs(values: Mapping, minimum_rows: int, maximum_rows: int = 16) -> dict[i
     return result
 
 
+def _depth_costs(values, depth, label):
+    curve = _costs(values, 0, depth)
+    if len(curve) != depth + 1:
+        raise ValueError(f"{label} require every accepted depth from 0 to {depth}")
+    return curve
+
+
+def _outcome_price(curve):
+    if all(value == curve[0] for value in curve.values()):
+        return curve[0]
+    return tuple(curve[i] for i in range(len(curve)))
+
+
 def lookup_tree_template(parents: Sequence[int]) -> DraftTree:
     """Build a bounded branching template from packed parent indices."""
     if (not isinstance(parents, Sequence) or isinstance(parents, (str, bytes, bytearray))
@@ -66,13 +79,18 @@ def _layout_prices(entries):
         raise ValueError("tree_layouts must be a sequence of layout prices")
     prices = {}
     for entry in entries:
-        if not isinstance(entry, Mapping) or entry.keys() != {"parents", "cost"}:
-            raise ValueError("each tree layout needs parents and a cost")
-        parents = tuple(lookup_tree_template(entry["parents"]).parent)
+        if not isinstance(entry, Mapping) or entry.keys() not in ({"parents", "cost"}, {"parents", "outcomes"}):
+            raise ValueError("each tree layout needs parents and either a cost or outcomes")
+        tree = lookup_tree_template(entry["parents"])
+        parents = tuple(tree.parent)
         if parents in prices:
             raise ValueError("duplicate tree layout price")
-        prices[parents] = _elapsed(entry["cost"])
-    return [{"parents": list(parents), "cost": cost} for parents, cost in prices.items()]
+        if "outcomes" in entry:
+            curve = _depth_costs(entry["outcomes"], max(tree.depths) + 1, "tree outcomes")
+            prices[parents] = {"parents": tree.parent, "outcomes": curve}
+        else:
+            prices[parents] = {"parents": tree.parent, "cost": _elapsed(entry["cost"])}
+    return list(prices.values())
 
 
 def lookup_cost_tables(tables: Mapping | None) -> dict:
@@ -92,9 +110,7 @@ def lookup_cost_tables(tables: Mapping | None) -> dict:
             rows = _row_count(key, 1, 16)
             if rows in outcomes:
                 raise ValueError(f"duplicate block outcomes for {rows} rows")
-            curve = _costs(entries, 0, rows - 1)
-            if len(curve) != rows:
-                raise ValueError(f"block outcomes for {rows} rows require every accepted depth from 0 to {rows - 1}")
+            curve = _depth_costs(entries, rows - 1, f"block outcomes for {rows} rows")
             outcomes[rows] = curve
             block[rows] = curve[0]  # The measured curve replaces the scalar at this width.
         result["block_outcomes"] = outcomes
@@ -295,8 +311,9 @@ class AdaptiveLookupDrafter:
     Costs are elapsed times in any common unit, keyed by forward row count
     including the pending token. Optional block_outcomes maps each measured
     width to costs at every accepted depth. It overrides scalar block prices
-    at those widths. Optional tree_layouts entries with parents and cost take
-    precedence over tree_costs for that exact packing. Supply block row 1 for greedy fallback.
+    at those widths. A tree_layouts entry supplies parents and either a scalar
+    cost or outcomes keyed by accepted depth, from zero through the longest path.
+    It overrides tree_costs for that exact packing. Supply block row 1 for greedy fallback.
     Missing shapes are skipped. With the tree verifier the drafter can choose
     several branches. The block verifier uses linear candidates. A measured
     copy can use up to fifteen draft positions. Requests longer than
@@ -321,14 +338,14 @@ class AdaptiveLookupDrafter:
         self._copy_widths = tuple(rows - 1 for rows in sorted(self._block) if rows > 1)
         self._copy_window = max(8, max(self._block) - 1)
         for rows, curve in tables.get("block_outcomes", {}).items():
-            if any(value != curve[0] for value in curve.values()):
-                self._block[rows] = tuple(curve[i] for i in range(rows))
+            self._block[rows] = _outcome_price(curve)
         self._tree = tables["tree_costs"]
         self._layouts = {}
         root_widths = set(_ROOT_WIDTHS.values())
         for entry in tables.get("tree_layouts", ()):
             parents = tuple(entry["parents"])
-            self._layouts.setdefault(len(parents) + 1, {})[parents] = entry["cost"]
+            cost = _outcome_price(entry["outcomes"]) if "outcomes" in entry else entry["cost"]
+            self._layouts.setdefault(len(parents) + 1, {})[parents] = cost
             if all(parent == -1 for parent in parents):
                 root_widths.add(len(parents))
         self._root_widths = {f"roots{width}": width for width in sorted(root_widths)}

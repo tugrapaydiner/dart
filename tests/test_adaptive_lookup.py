@@ -5,7 +5,11 @@ from threading import Barrier
 import pytest
 import torch
 
-from dart.drafters.adaptive_lookup import AdaptiveLookupDrafter, _History
+from dart.drafters.adaptive_lookup import (
+    AdaptiveLookupDrafter,
+    _History,
+    lookup_cost_tables,
+)
 from dart.runtime.engine import DartEngine
 from dart.runtime.factory import build_engine
 from dart.runtime.types import DecodeConfig
@@ -288,6 +292,48 @@ def test_layout_price_uses_the_tree_left_after_eos_clipping():
     history = [2, 8, 11, 2, 6, 10, 2]
     assert drafter.propose_tree(history, 2, eos_token_ids={10}) == DraftTree([6, 8, 11], parents)
     assert drafter.propose_tree(history, 2, eos_token_ids={11}) == DraftTree.chain([])
+
+
+@pytest.mark.parametrize("miss, hit, take", [(1, 32, False), (3, 0.25, True), (2, 2, True)])
+def test_tree_depth_cost_weights_root_hits_and_misses(miss, hit, take):
+    tree = DraftTree([2, 1], [-1, -1])
+    curve = {"0": miss, "1": hit}
+    drafter = AdaptiveLookupDrafter({1: 2.5}, tree_layouts=[{"parents": tree.parent, "outcomes": curve}])
+    curve.clear()
+    assert drafter.propose_tree([1, 2], 1) == (tree if take else DraftTree.chain([]))
+    assert drafter.propose([1, 2], 1) == []
+
+
+@pytest.mark.parametrize("tail, take", [(1, True), (10000, False)])
+def test_tree_depth_cost_matches_the_clipped_fork(tail, take):
+    history = [2, 8, 11, 2, 6, 10, 2]
+    tree = DraftTree.from_branches([[6], [8, 11]])
+    layout = {"parents": tree.parent, "outcomes": {0: 1, 1: 1, 2: tail}}
+    drafter = AdaptiveLookupDrafter({1: 4}, {4: 0.25}, tree_layouts=[layout])
+    assert drafter.propose_tree(history, 2, eos_token_ids={10}) == (tree if take else DraftTree.chain([]))
+    assert drafter.propose_tree(history, 2, eos_token_ids={11}) == DraftTree.from_branches([[6, 10], [8]])
+    assert drafter.propose_tree(history, 2, max_nodes=2, eos_token_ids={10}) == DraftTree.chain([])
+
+
+@pytest.mark.parametrize("curve", [{0: 1}, {0: 1, 2: 1}, {0: 1, 1: 2, 2: 3}, {0: 1, "0": 2, 1: 3},
+                                    {0: float("nan"), 1: 3}, {0: 1, 1: -1}, {False: 1, 1: 2}])
+def test_tree_depth_cost_requires_each_possible_depth(curve):
+    with pytest.raises(ValueError):
+        AdaptiveLookupDrafter({1: 1}, tree_layouts=[{"parents": [-1, -1], "outcomes": curve}])
+
+
+def test_tree_depth_cost_table_round_trips():
+    parents = [-1, 0, 0]
+    entry = {"parents": parents, "outcomes": {"2": 5, "0": 7, "1": 2}}
+    tables = lookup_cost_tables({"block_costs": {"1": 3}, "tree_layouts": [entry]})
+    parents.clear()
+    entry["outcomes"].clear()
+    assert tables["tree_layouts"] == [{"parents": [-1, 0, 0], "outcomes": {0: 7, 1: 2, 2: 5}}]
+    assert lookup_cost_tables(tables) == tables
+    with pytest.raises(ValueError):
+        lookup_cost_tables({**tables, "tree_layouts": [{**tables["tree_layouts"][0], "cost": 4}]})
+    with pytest.raises(ValueError, match="duplicate tree layout"):
+        lookup_cost_tables({**tables, "tree_layouts": [*tables["tree_layouts"], {"parents": [-1, 0, 0], "cost": 4}]})
 
 
 def test_uses_recent_branches_and_prices_the_clipped_shape():
