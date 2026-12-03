@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from contextlib import ExitStack
+from dataclasses import replace
 
 import numpy as np
 
@@ -72,8 +73,10 @@ def measure_headroom(
 ) -> dict:
     if "perfect_draft" in baselines:
         raise ValueError("perfect_draft is reserved for the headroom diagnostic")
+    config.validate()
     if not set(BASELINES).issubset(baselines) or config.mode != "exact" or config.draft_len < 1:
         raise ValueError("headroom needs the three target-only baselines, exact mode, and draft_len >= 1")
+    diagnostic_config = replace(config, allowed_lanes=[PrecomputedDrafter.name])
     continuations = [list(tokens(baselines["hf_greedy"](prompt))) for prompt in prompts]
     with ExitStack() as stack:
         engines = {
@@ -82,7 +85,7 @@ def measure_headroom(
         }
 
         def perfect(prompt):
-            return engines[tuple(prompt)].generate(prompt, config)
+            return engines[tuple(prompt)].generate(prompt, diagnostic_config)
 
         rounds = []
         for prompt, continuation in zip(prompts, continuations):

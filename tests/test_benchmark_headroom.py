@@ -142,3 +142,35 @@ def test_paired_control_rejects_reserved_name_before_generation():
     methods = dict.fromkeys([*headroom.BASELINES, "perfect_draft"], lambda _: pytest.fail("unexpected call"))
     with pytest.raises(ValueError, match="perfect_draft"):
         measure_headroom(methods, [[1]], None, DecodeConfig(draft_len=2))
+
+
+@pytest.mark.parametrize("allowed", [[], ["ngram"]])
+def test_headroom_restricted_lanes_only_apply_to_controls(allowed):
+    target = build_tiny_target()
+    target.eos_token_ids = frozenset()
+    prompt = [7, 8, 9]
+    config = DecodeConfig(max_new_tokens=8, draft_len=4, allowed_lanes=allowed.copy())
+    continuation = target.greedy_generate(prompt, 8)
+    with DartEngine(target, PrecomputedDrafter(prompt, continuation)) as control:
+        def restricted(tokens):
+            result = control.generate(tokens, config)
+            assert all(r.n_draft_proposed == 0 for r in result.rounds)
+            return result
+
+        report = measure_headroom({
+            "hf_greedy": run_bench.build_hf_method(target, 8),
+            "target_greedy": run_bench.build_target_method(target, 8),
+            "target_only": restricted,
+        }, [prompt], target, config, warmup=1, repeats=2)
+
+    assert config.allowed_lanes == allowed
+    assert report["budget"]["mean_proposal_rounds"] == 2
+    assert report["per_prompt"][0]["extra_draft_ms_per_round"] is not None
+
+
+def test_headroom_restricted_lanes_validate_before_precomputing():
+    config = DecodeConfig(draft_len=2)
+    config.allowed_lanes = "ngram"
+    methods = dict.fromkeys(headroom.BASELINES, lambda _: pytest.fail("unexpected generation"))
+    with pytest.raises(ValueError, match="allowed_lanes"):
+        measure_headroom(methods, [[1]], None, config)
