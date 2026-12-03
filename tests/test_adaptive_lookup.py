@@ -139,6 +139,28 @@ def test_frequent_roots_respect_prices_and_node_budget():
     assert drafter.propose(tokens, 2) == []
 
 
+@pytest.mark.parametrize("width", range(2, 16))
+def test_measured_root_layout_fits_with_more_tokens_available(width):
+    tokens = list(range(20))
+    layout = {"parents": [-1] * width, "cost": 1}
+    drafter = AdaptiveLookupDrafter({1: 4}, tree_layouts=[layout], eos_token_ids={18})
+    ranked = [19, *range(17, -1, -1)]
+    assert drafter.propose_tree(tokens, 1) == DraftTree(ranked[:width], [-1] * width)
+    assert drafter.propose_tree(tokens, 1, max_nodes=width - 1) == DraftTree.chain([])
+    assert drafter.propose(tokens, 1) == []
+
+
+def test_measured_root_layout_competes_with_other_shapes():
+    tokens = list(range(12))
+    ranked = tokens[::-1]
+    layouts = [{"parents": [-1] * 7, "cost": 1}, {"parents": [-1] * 5, "cost": 8},
+               {"parents": [-1, -1, 1], "cost": 0.25}]
+    drafter = AdaptiveLookupDrafter({1: 4}, {5: 2, 6: 0.5}, tree_layouts=layouts)
+    assert drafter.propose_tree(tokens, 1) == DraftTree(ranked[:7], [-1] * 7)
+    assert drafter.propose_tree(tokens, 1, max_nodes=6) == DraftTree(ranked[:4], [-1] * 4)
+    assert drafter.propose_tree(tokens[:3], 1) == DraftTree.chain([])
+
+
 @pytest.mark.parametrize("width", [2, 4, 8, 15])
 def test_frequent_roots_follow_promotions_and_recency_ties(width):
     drafter = AdaptiveLookupDrafter({1: 2}, {width + 1: 1}, eos_token_ids={99})

@@ -104,9 +104,10 @@ def lookup_cost_tables(tables: Mapping | None) -> dict:
 
 
 class _History:
-    def __init__(self, eos: frozenset[int], copy_window: int = 8) -> None:
+    def __init__(self, eos: frozenset[int], copy_window: int = 8, root_widths=_ROOT_WIDTHS) -> None:
         self.eos = eos
         self.copy_window = copy_window
+        self.root_widths = root_widths
         self.tokens: list[int] = []
         self.positions: dict[int, list[int]] = defaultdict(list)
         self._indexed: dict[int, int] = {}
@@ -215,8 +216,10 @@ class _History:
                 yield name, depth, nodes, paths
         elif self.roots:
             available = len(self.roots)
-            for name, width in _ROOT_WIDTHS.items():
+            for name, width in self.root_widths.items():
                 yield name, 1, min(width, available), ()  # Each root is one node.
+                if width >= available:
+                    break
 
     def append(self, token: int) -> None:
         self._copy_survival.clear()  # The new observation changes the copy odds.
@@ -257,7 +260,7 @@ class _History:
 
     def _path_survival(self, name, depth):
         if not self.context[0]:
-            hits = sum(self.root_hits[:_ROOT_WIDTHS[name]])
+            hits = sum(self.root_hits[:self.root_widths[name]])
             trials = self.root_trials + 1
             prior = (hits + 0.5) / trials
             return ((hits + prior) / trials,)
@@ -322,9 +325,13 @@ class AdaptiveLookupDrafter:
                 self._block[rows] = tuple(curve[i] for i in range(rows))
         self._tree = tables["tree_costs"]
         self._layouts = {}
+        root_widths = set(_ROOT_WIDTHS.values())
         for entry in tables.get("tree_layouts", ()):
             parents = tuple(entry["parents"])
             self._layouts.setdefault(len(parents) + 1, {})[parents] = entry["cost"]
+            if all(parent == -1 for parent in parents):
+                root_widths.add(len(parents))
+        self._root_widths = {f"roots{width}": width for width in sorted(root_widths)}
         self._min_tree_rows = min(self._tree.keys() | self._layouts.keys(), default=17)
         if type(max_history) is not int or not 1 <= max_history <= 1024:
             raise ValueError("max_history must be an integer from 1 to 1024")
@@ -363,7 +370,7 @@ class AdaptiveLookupDrafter:
             return ()  # A later round can index the confirmed prefix if its budget grows.
         history = getattr(self._request, "history", None)
         if history is None or history.eos != eos or committed[:len(history.tokens)] != history.tokens:
-            history = _History(eos, self._copy_window)
+            history = _History(eos, self._copy_window, self._root_widths)
         for token in committed[len(history.tokens):]:
             history.append(token)
         if hasattr(self._request, "history"):
