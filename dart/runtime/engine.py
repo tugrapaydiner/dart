@@ -426,7 +426,7 @@ class DartEngine:
     @torch.inference_mode()
     def generate(
         self,
-        prompt_ids: list[int] | str,
+        prompt_ids: list[int] | torch.Tensor | str,
         config: Optional[DecodeConfig] = None,
     ) -> GenerationOutput:
         with ExitStack() as cleanup:
@@ -480,10 +480,18 @@ class DartEngine:
         reset_gpu_memory_stats(self.target.device)  # Reset this device's process peak.
         t_start = time.perf_counter()
 
-        prompt = list(prompt_ids)
+        if isinstance(prompt_ids, torch.Tensor):
+            if prompt_ids.ndim == 2 and prompt_ids.size(0) == 1:
+                prompt_ids = prompt_ids.squeeze(0)
+            if prompt_ids.ndim != 1:
+                raise ValueError(f"expected [T] or [1, T] token ids, got {tuple(prompt_ids.shape)}")
+        else:
+            prompt_ids = list(prompt_ids)
+        prompt_len = len(prompt_ids)
         for_request = getattr(self.target, "for_request", None)  # Capacity buckets pick a target per request.
-        target = self.target if for_request is None else for_request(len(prompt), config.max_new_tokens)
-        target.validate_generation(len(prompt), config.max_new_tokens)
+        target = self.target if for_request is None else for_request(prompt_len, config.max_new_tokens)
+        target.validate_generation(prompt_len, config.max_new_tokens)
+        prompt = prompt_ids.long().tolist() if isinstance(prompt_ids, torch.Tensor) else prompt_ids
         if self.scheduler is not None and hasattr(self.scheduler, "reset"):
             self.scheduler.reset()  # Zero-output and failed prefills start a new request too.
         if config.max_new_tokens == 0:
