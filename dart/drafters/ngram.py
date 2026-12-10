@@ -60,6 +60,27 @@ def _recent_first_index(committed: list[int], start: int, end: int) -> Callable[
     return index
 
 
+def _wide_suffix_lengths(committed: list[int], start: int, minimum: int, maximum: int) -> Iterator[int]:
+    yield maximum
+    # Prefix lengths in the reversed window are suffix matches in the original history.
+    borders = [0] * (maximum - 1)
+    matched = best = 0
+    for offset in range(1, len(committed) - start):
+        token = committed[-1 - offset]
+        while matched and token != committed[-1 - matched]:
+            matched = borders[matched - 1]
+        if token == committed[-1 - matched]:
+            matched += 1
+            if matched == maximum - 1:
+                yield matched
+                return
+            best = max(best, matched)
+        if offset < len(borders):
+            borders[offset] = matched
+    if best >= minimum:
+        yield best
+
+
 class NGramDrafter:
     name = "ngram"
     requires_entropy = False
@@ -115,7 +136,11 @@ class NGramDrafter:
         found: list[list[int]] = []
         room = max_nodes if max_nodes is not None and max_nodes < limit * max_tokens else None
         longest = min(self.max_ngram, window_size - first)
-        for n in range(longest, self.min_ngram - 1, -1):
+        if longest - self.min_ngram >= 32:
+            lengths = _wide_suffix_lengths(committed, scan_from, self.min_ngram, longest)
+        else:
+            lengths = iter(range(longest, self.min_ngram - 1, -1))
+        for n in lengths:
             pattern = committed[seq_len - n :]
             offset, stop = first, window_size - n + 1
             while True:

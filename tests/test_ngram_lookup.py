@@ -34,7 +34,7 @@ def test_lookup_matches_exhaustive_search(length, vocab, scan):
     rng = random.Random(1000 + length + vocab)
     sequence = [rng.randrange(vocab) for _ in range(length)]
     saved = list(sequence)
-    for minimum, maximum in [(1, 1), (1, 4), (2, 6), (9, 12)]:
+    for minimum, maximum in [(1, 1), (1, 4), (2, 6), (9, 12), (2, 64)]:
         drafter = NGramDrafter(min_ngram=minimum, max_ngram=maximum, max_scan=scan, tree_width=3)
         for budget in [0, 1, 4]:
             expected = reference_branches(sequence, budget, minimum, maximum, scan, 3)
@@ -63,6 +63,26 @@ def test_lookup_honors_scan_boundary_and_reused_mutable_inputs():
     sequence.append(3)
     assert drafter.propose(sequence, 2) == []
     assert drafter.propose([1, 2, 7, 1, 2], 2) == [7, 1]
+
+
+@pytest.mark.parametrize("minimum, scan, expected", [
+    (1, None, [[9, 10], [7, 8]]), (19, None, []), (1, 120, [[9, 10]]),
+])
+def test_wide_suffix_search(minimum, scan, expected):
+    class History(list):
+        suffix_reads = 0
+
+        def __getitem__(self, key):
+            if isinstance(key, slice) and key.stop is None and key.step is None:
+                self.suffix_reads += 1
+            return super().__getitem__(key)
+
+    key = list(range(40, 58))
+    history = History([*range(300, 492), *key, 7, 8, *range(500, 570), *key, 9, 10, *range(600, 655), *key])
+    drafter = NGramDrafter(min_ngram=minimum, max_ngram=256, max_scan=scan)
+    assert drafter.propose(history, 2) == (expected[0] if expected else [])
+    assert drafter.propose_tree(history, 2) == DraftTree.from_branches(expected)
+    assert history.suffix_reads <= 8
 
 
 @pytest.mark.parametrize("tree", [False, True])
