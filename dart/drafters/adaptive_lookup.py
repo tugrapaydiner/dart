@@ -268,7 +268,8 @@ class _History:
                 pending.append((context, name, depth + 1, remaining))
         positions = self.positions[token]
         positions.append(len(self.tokens))
-        self._rank_root(token, len(positions))
+        if self.root_widths:
+            self._rank_root(token, len(positions))
         self.tokens.append(token)
         self.context, self.copies = self._copy_offers()
         pending.extend((self.context, name, 1, paths) for name, paths in self.copies.items())
@@ -341,7 +342,9 @@ class AdaptiveLookupDrafter:
             self._block[rows] = _outcome_price(curve)
         self._tree = tables["tree_costs"]
         self._layouts = {}
-        root_widths = set(_ROOT_WIDTHS.values())
+        root_widths = set()
+        if self._tree or 2 in self._block:  # A single root uses the two-row block price.
+            root_widths.update(_ROOT_WIDTHS.values())
         for entry in tables.get("tree_layouts", ()):
             parents = tuple(entry["parents"])
             cost = _outcome_price(entry["outcomes"]) if "outcomes" in entry else entry["cost"]

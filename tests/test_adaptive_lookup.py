@@ -72,6 +72,21 @@ def test_one_confirmed_token_still_supplies_a_priced_root():
     assert drafter.propose([5], 15) == [5]
 
 
+@pytest.mark.parametrize("layouts, branches", [
+    ([], [[6, 10]]),
+    ([{"parents": [-1, 0, -1, 2], "cost": 0.01}], [[6, 10], [8, 11]]),
+])
+def test_lookup_skips_unpriced_root_ranking(monkeypatch, layouts, branches):
+    def unexpected_rank(self, token, count):
+        pytest.fail("ranked roots with no usable price")
+
+    monkeypatch.setattr(_History, "_rank_root", unexpected_rank)
+    drafter = AdaptiveLookupDrafter({1: 2, 3: 0.25}, tree_layouts=layouts)
+    tokens = [2, 8, 11, 2, 6, 10, 2]
+    assert drafter.propose(tokens, 2) == [6, 10]
+    assert drafter.propose_tree(tokens, 2) == DraftTree.from_branches(branches)
+
+
 def test_long_measured_copy_stops_before_eos():
     path = list(range(10, 25))
     drafter = AdaptiveLookupDrafter({1: 2, 11: 0.2, 16: 0.02}, eos_token_ids={20})
