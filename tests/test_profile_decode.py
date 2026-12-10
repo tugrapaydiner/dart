@@ -12,6 +12,7 @@ from dart.drafters.ngram import NGramDrafter
 from dart.models.target import TargetModel
 from dart.runtime.engine import DartEngine
 from dart.runtime.types import DecodeConfig
+from dart.verification.tree_verify import DraftTree
 from tests.conftest import build_tiny_target
 from tests.test_cli_check import Tokenizer
 from tests.test_cli_check import local_model as local_model
@@ -37,6 +38,9 @@ def test_trace_records_real_operators_and_preserves_output_and_hooks(tmp_path):
     assert report["gpu_events"] == 0 and not report["gpu_timeline_available"]
     assert report["trace_bytes"] == path.stat().st_size > 0
     assert any("tolist" in row["name"] for row in report["python_calls"])
+    shapes = report["proposal_shapes"]
+    assert shapes["tree"]["rounds"] == 0
+    assert sum(row["committed_tokens"] for row in shapes.values()) == report["generated_tokens"] - 1
     assert all("/" not in row["file"] and "\\" not in row["file"] for row in report["python_calls"])
     assert json.loads(path.read_text(encoding="utf-8"))["traceEvents"]
     assert not target.model._forward_hooks and not target.model._forward_pre_hooks
@@ -67,6 +71,32 @@ def test_trace_selected_verifiers(tmp_path, mixed):
         assert calls[f"dart.verify.{name}"] == count
 
 
+@pytest.mark.parametrize("node_cap, totals", [
+    (2, [(1, 0, 0, 1), (1, 2, 1, 2), (1, 2, 1, 2)]),
+    (1, [(2, 0, 0, 2), (2, 2, 1, 3), (0, 0, 0, 0)]),
+])
+def test_trace_submitted_shapes(tmp_path, node_cap, totals):
+    class Drafter(NGramDrafter):
+        def propose_tree(self, history, max_tokens):
+            if len(history) == 3:
+                return DraftTree.chain([])
+            if len(history) == 4:
+                return DraftTree.chain([0, 13])
+            return DraftTree([12, 0], [-1, -1])
+
+    target = build_tiny_target()
+    with torch.no_grad():
+        target.model.lm_head.weight.zero_()
+    config = DecodeConfig(max_new_tokens=6, draft_len=2, max_tree_nodes=node_cap)
+    with DartEngine(target, Drafter(), verifier="tree") as engine:
+        report = trace_decode(engine, [7, 8], config, tmp_path / "shapes.json")
+    fields = ("rounds", "proposed_nodes", "accepted_tokens", "committed_tokens")
+    expected = {name: dict(zip(fields, values)) for name, values in zip(("greedy", "linear", "tree"), totals)}
+    assert report["proposal_shapes"] == expected
+    calls = {op["name"]: op["calls"] for op in report["operations"]}
+    assert calls["dart.verify.tree"] == report["rounds"] == sum(row["rounds"] for row in expected.values())
+
+
 def test_one_token_trace_keeps_cacheless_prefill(tmp_path, monkeypatch):
     target = build_tiny_target()
     forward = target._run_model
@@ -81,6 +111,8 @@ def test_one_token_trace_keeps_cacheless_prefill(tmp_path, monkeypatch):
         report = trace_decode(engine, [7, 8], DecodeConfig(max_new_tokens=1), tmp_path / "one.json")
     assert cacheless == [True] * 4
     assert report["rounds"] == 0
+    assert set(report["proposal_shapes"]) == {"greedy", "linear", "tree"}
+    assert all(value == 0 for row in report["proposal_shapes"].values() for value in row.values())
     assert any(op["name"] == "dart.prefill" and op["calls"] == 1 for op in report["operations"])
 
 

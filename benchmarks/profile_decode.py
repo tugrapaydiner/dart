@@ -26,6 +26,7 @@ from dart.models.target import TargetModel
 from dart.presets import supra_config
 from dart.runtime.factory import build_engine
 from dart.runtime.metrics import output_hash
+from dart.verification.tree_verify import DraftTree, _is_chain
 
 
 def trace_decode(engine, prompt, config, trace_path: str | Path) -> dict:
@@ -58,11 +59,34 @@ def trace_decode(engine, prompt, config, trace_path: str | Path) -> dict:
         return run
 
     resolve = engine._resolve_verifier
+    proposal_shapes = {
+        shape: {"rounds": 0, "proposed_nodes": 0, "accepted_tokens": 0, "committed_tokens": 0}
+        for shape in ("greedy", "linear", "tree")
+    }
 
     @wraps(resolve)
     def traced_verifier(name, needs_entropy):
         call = labelled(resolve(name, needs_entropy), f"dart.verify.{name}")
-        return labelled(call, "dart.verify")
+        verify = labelled(call, "dart.verify")
+
+        @wraps(verify)
+        def run(target, state, pending, drafts):
+            nodes = len(drafts)  # Count the proposal before the verifier simplifies it.
+            if nodes == 0:
+                shape = "greedy"
+            elif isinstance(drafts, DraftTree) and not _is_chain(drafts):
+                shape = "tree"
+            else:
+                shape = "linear"
+            result = verify(target, state, pending, drafts)
+            counts = proposal_shapes[shape]
+            counts["rounds"] += 1
+            counts["proposed_nodes"] += nodes
+            counts["accepted_tokens"] += result.n_draft_accepted
+            counts["committed_tokens"] += len(result.committed)
+            return result
+
+        return run
 
     traced_verifier._profiled_method = getattr(resolve, "_profiled_method", resolve)
     activities = [torch.profiler.ProfilerActivity.CPU]
@@ -111,6 +135,7 @@ def trace_decode(engine, prompt, config, trace_path: str | Path) -> dict:
         "prompt_tokens": len(prompt), "decode": asdict(config),
         "generated_tokens": len(output.token_ids), "output_hash": output_hash(output.token_ids),
         "finished_eos": output.metadata["finished_eos"], "rounds": len(output.rounds),
+        "proposal_shapes": proposal_shapes,
         "request_ms": request_ms, "gpu_events": gpu_events,
         "gpu_timeline_available": gpu_events > 0, "trace_bytes": trace_path.stat().st_size,
         "phases": phases,
