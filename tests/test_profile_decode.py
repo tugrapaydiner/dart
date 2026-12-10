@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import replace
 
 import pytest
@@ -8,11 +9,14 @@ import torch
 
 from benchmarks.profile_decode import main, trace_decode
 from dart.drafters.ngram import NGramDrafter
+from dart.models.target import TargetModel
 from dart.runtime.engine import DartEngine
 from dart.runtime.types import DecodeConfig
 from tests.conftest import build_tiny_target
+from tests.test_cli_check import Tokenizer
 from tests.test_cli_check import local_model as local_model
 from tests.test_corpus_eval import records
+from tests.test_round_actions import ScriptedScheduler
 
 
 def test_trace_records_real_operators_and_preserves_output_and_hooks(tmp_path):
@@ -36,6 +40,48 @@ def test_trace_records_real_operators_and_preserves_output_and_hooks(tmp_path):
     assert all("/" not in row["file"] and "\\" not in row["file"] for row in report["python_calls"])
     assert json.loads(path.read_text(encoding="utf-8"))["traceEvents"]
     assert not target.model._forward_hooks and not target.model._forward_pre_hooks
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_trace_selected_verifiers(tmp_path, mixed):
+    target = build_tiny_target()
+    with torch.no_grad():
+        target.model.lm_head.weight.zero_()
+    lane = NGramDrafter()
+    if mixed:
+        scheduler = ScriptedScheduler([(1, "block"), (2, "tree")], lane="ngram")
+        engine = DartEngine(target, lanes={"ngram": lane}, scheduler=scheduler)
+    else:
+        engine = DartEngine(target, lane, verifier="tree")
+    prompt = [7, 8, 7, 8]
+    config = DecodeConfig(max_new_tokens=6, draft_len=2)
+    with engine:
+        expected = engine.generate(prompt, config)
+        counts = Counter(r.verifier for r in expected.rounds)
+        assert set(counts) == ({"block", "tree"} if mixed else {"tree"})
+        report = trace_decode(engine, prompt, config, tmp_path / "rounds.json")
+        assert "_round_drafts" not in vars(engine) and "_resolve_verifier" not in vars(engine)
+    calls = {op["name"]: op["calls"] for op in report["operations"]}
+    assert calls["dart.draft"] == calls["dart.verify"] == len(expected.rounds)
+    for name, count in counts.items():
+        assert calls[f"dart.verify.{name}"] == count
+
+
+def test_one_token_trace_keeps_cacheless_prefill(tmp_path, monkeypatch):
+    target = build_tiny_target()
+    forward = target._run_model
+    cacheless = []
+
+    def observed(state, **kwargs):
+        cacheless.append(state is None)
+        return forward(state, **kwargs)
+
+    monkeypatch.setattr(target, "_run_model", observed)
+    with DartEngine(target) as engine:
+        report = trace_decode(engine, [7, 8], DecodeConfig(max_new_tokens=1), tmp_path / "one.json")
+    assert cacheless == [True] * 4
+    assert report["rounds"] == 0
+    assert any(op["name"] == "dart.prefill" and op["calls"] == 1 for op in report["operations"])
 
 
 @pytest.mark.parametrize("config", [
@@ -115,3 +161,20 @@ def test_command_profiles_the_selected_native_norm_backend(local_model, tmp_path
     report = json.loads(output.read_text())
     assert report["target"]["native_rms_norms"] == 5 and len(built) == 1
     assert any("rms_norm" in row["name"] for row in report["operations"])
+
+
+def test_trace_priced_lookup(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    target = TargetModel(build_tiny_target().model, tokenizer=Tokenizer())
+    with torch.no_grad():
+        target.model.lm_head.weight.zero_()
+    monkeypatch.setattr("dart.runtime.factory.build_target", lambda spec: target)
+    monkeypatch.setattr("benchmarks.profile_decode.load_frozen", lambda *args: records())
+    costs = tmp_path / "costs.json"
+    costs.write_text(json.dumps({"block_costs": {"1": 1, "2": 1}}), encoding="utf-8")
+    output = tmp_path / "priced.json"
+    main(["--model", str(tmp_path), "--lookup-costs", str(costs), "--case", "a", "--max-new", "3",
+          "--out", str(output)])
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["policy"] == "adaptive_lookup"
+    assert any(op["name"] == "dart.verify.tree" for op in report["operations"])
