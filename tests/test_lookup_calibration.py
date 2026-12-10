@@ -204,7 +204,8 @@ def test_tree_outcome_sweep_visits_each_row_once_per_pass(monkeypatch):
 
 
 @pytest.mark.parametrize("row", [1, None])
-def test_joint_tree_layouts_keep_prices_and_share_prefill(monkeypatch, row):
+@pytest.mark.parametrize("lengths", [None, [1, 3]], ids=["trees", "combined_block_tree"])
+def test_joint_tree_layouts_keep_prices_and_share_prefill(monkeypatch, row, lengths):
     from benchmarks import lookup_calibration as calib
 
     target = build_tiny_target()
@@ -222,7 +223,7 @@ def test_joint_tree_layouts_keep_prices_and_share_prefill(monkeypatch, row):
         assert state.seq_len == 3
         result = verify(model, state, pending, tree, **kwargs)
         slot = result.hidden_index
-        base = 10 * (1 + layouts.index(tree.parent)) if len(tree) else 1
+        base = 10 * (1 + layouts.index(tree.parent)) if tree.parent in layouts else 1 + 2 * len(tree)
         clock[0] += base + slot
         visits.append((tuple(tree.parent), slot))
         return result
@@ -231,14 +232,25 @@ def test_joint_tree_layouts_keep_prices_and_share_prefill(monkeypatch, row):
     monkeypatch.setattr(calib, "verify_tree_greedy", check)
     monkeypatch.setattr(calib, "perf_counter", lambda: clock[0] / 1000)
     table = calib.measure_tree_layouts(target, [5, 4, 6], [*layouts, layouts[0]],
-                                       retained_row=row, repeats=2, seed=3)
+                                       retained_row=row, repeats=2, seed=3, draft_lengths=lengths)
     rows = range(4) if row is None else [row]
     wanted = [(tuple(parents), slot) for parents in layouts for slot in rows]
     wanted.append(((), 0))  # One greedy control per pass.
+    for length in lengths or ():
+        wanted.extend((tuple(range(-1, length - 1)), slot) for slot in range(length + 1))
     n = len(wanted)
     assert fills == [[5, 4, 6]] and Counter(visits) == Counter(wanted * 3)
     assert visits[n:2 * n] == visits[2 * n:][::-1]
-    assert table["block_costs"] == pytest.approx({1: 1}) and table["tree_costs"] == {}
+    assert not table["tree_costs"]
+    if lengths:
+        assert table["block_costs"] == pytest.approx({1: 1, 2: 3, 4: 7})
+        assert set(table["block_outcomes"]) == {1, 2, 4}
+        for length in [0, *lengths]:
+            assert table["block_outcomes"][length + 1] == pytest.approx(
+                {slot: 1 + 2 * length + slot for slot in range(length + 1)}
+            )
+    else:
+        assert table["block_costs"] == pytest.approx({1: 1}) and "block_outcomes" not in table
     first, second = table["tree_layouts"]
     assert [first["parents"], second["parents"]] == layouts
     if row is None:
@@ -288,9 +300,38 @@ def test_tree_outcome_sweep_cli_requires_tree_parents(inputs, capsys):
     assert not loaded and not out.exists()
 
 
+@pytest.mark.parametrize("flags,key", [
+    ([], "tree_costs"), (["--tree-layout-only"], "cost"), (["--tree-outcomes"], "outcomes"),
+])
+def test_combined_block_tree_command(inputs, monkeypatch, flags, key):
+    args, out, loaded = inputs
+    monkeypatch.setattr(TargetModel, "_collect_eos_ids", lambda self: frozenset())
+    assert cli.main([*args, "--block-outcomes", "--block-draft-lengths", "2",
+                     "--tree-parents", "-1", "-1", *flags, "--repeats", "1"]) == 0
+    table = json.loads(out.read_text())
+    assert set(table["block_outcomes"]) == {"1", "3"} and set(table["block_outcomes"]["3"]) == {"0", "1", "2"}
+    if key == "tree_costs":
+        assert set(table[key]) == {"3"} and "tree_layouts" not in table
+    else:
+        layout, = table["tree_layouts"]
+        assert layout["parents"] == [-1, -1] and key in layout and not table["tree_costs"]
+    assert loaded == [supra_config(args[2], policy="adaptive_lookup", lookup_costs=table)["target"]]
+
+
+@pytest.mark.parametrize("lengths,parents", [([3], [-1, -1]), ([1], [-1, 0, 1, -1])])
+def test_combined_block_tree_checks_longest_context(monkeypatch, lengths, parents):
+    from benchmarks.lookup_calibration import measure_tree_layouts
+
+    target = build_tiny_target()
+    target.model.config.max_position_embeddings = 5
+    monkeypatch.setattr(target, "prefill", lambda *_: pytest.fail("unexpected prefill"))
+    with pytest.raises(ValueError, match="4 free context positions"):
+        measure_tree_layouts(target, [1, 2], [parents], retained_row=None, draft_lengths=lengths)
+
+
 @pytest.mark.parametrize("flags", [
     ["--tree-row", "1"], ["--tree-parents", "-1", "0"], ["--tree-parents", "-1", "-1", "--tree-row", "3"],
-    ["--tree-parents", "-1", "-1", "--block-outcomes"], ["--tree-parents", "-1", "-1", "--block-accepts", "1"],
+    ["--tree-parents", "-1", "-1", "--block-accepts", "1"],
     ["--tree-parents", "-1", "-1", "--outcome", "accept-first"],
     ["--tree-parents", "-1", "-1", "--tree-outcomes", "--tree-row", "1"],
 ])
