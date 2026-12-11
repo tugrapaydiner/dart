@@ -76,6 +76,60 @@ def test_headroom_replays_full_matches_including_eos(device, early_eos, monkeypa
         assert report["budget"]["mean_proposal_rounds"] > 0
 
 
+def test_headroom_preflight_reuses_each_reference_and_perfect_run(monkeypatch):
+    target = build_tiny_target()
+    target.eos_token_ids = frozenset()
+    prompts = [[7, 8, 9], [7, 8, 9]]
+    config = DecodeConfig(max_new_tokens=8, draft_len=4)
+    continuation = target.greedy_generate(prompts[0], 8)
+    calls = {"reference": 0, "perfect": 0}
+    generate = DartEngine.generate
+
+    def reference(prompt):
+        calls["reference"] += 1
+        return continuation
+
+    def observe(engine, *args, **kwargs):
+        calls["perfect"] += 1
+        return generate(engine, *args, **kwargs)
+
+    monkeypatch.setattr(DartEngine, "generate", observe)
+    methods = dict.fromkeys(headroom.BASELINES, lambda _: continuation)
+    methods["hf_greedy"] = reference
+    report = measure_headroom(methods, prompts, target, config, warmup=1, repeats=2)
+    assert calls == {"reference": 10, "perfect": 8}
+    assert len(report["timing"]["samples"]) == 16
+    assert [row["mean_proposal_rounds"] for row in report["per_prompt"]] == [2, 2]
+
+
+@pytest.mark.parametrize("fault", ["rejected", "missing"])
+@pytest.mark.parametrize("call", [2, 4])
+def test_headroom_preflight_checks_later_proposals(monkeypatch, fault, call):
+    target = build_tiny_target()
+    target.eos_token_ids = frozenset()
+    prompt = [5, 7, 9]
+    continuation = target.greedy_generate(prompt, 8)
+    methods = dict.fromkeys(headroom.BASELINES, lambda _: continuation)
+    generate = DartEngine.generate
+    calls = 0
+
+    def change_round(engine, *args, **kwargs):
+        nonlocal calls
+        output = generate(engine, *args, **kwargs)
+        calls += 1
+        if calls == call:
+            row = output.rounds[0]
+            row.n_draft_accepted = 0
+            if fault == "missing":
+                row.n_draft_proposed = 0
+        return output
+
+    monkeypatch.setattr(DartEngine, "generate", change_round)
+    with pytest.raises(ValueError, match="perfect-draft"):
+        measure_headroom(methods, [prompt], target, DecodeConfig(max_new_tokens=8, draft_len=4), warmup=1, repeats=2)
+    assert calls == call
+
+
 def test_paired_control_command_times_each_lane_once(monkeypatch, tmp_path):
     batches = []
     measure = run_bench.measure_methods

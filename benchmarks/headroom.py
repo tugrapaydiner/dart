@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from benchmarks.timing import Method, measure_methods, tokens
+from benchmarks.timing import Method, measure_methods
 from dart.models.target import TargetModel
 from dart.runtime.engine import DartEngine
 from dart.runtime.types import DecodeConfig
@@ -77,23 +77,34 @@ def measure_headroom(
     if not set(BASELINES).issubset(baselines) or config.mode != "exact" or config.draft_len < 1:
         raise ValueError("headroom needs the three target-only baselines, exact mode, and draft_len >= 1")
     diagnostic_config = replace(config, allowed_lanes=[PrecomputedDrafter.name])
-    continuations = [list(tokens(baselines["hf_greedy"](prompt))) for prompt in prompts]
     with ExitStack() as stack:
-        engines = {
-            tuple(prompt): stack.enter_context(DartEngine(target, PrecomputedDrafter(prompt, continuation)))
-            for prompt, continuation in zip(prompts, continuations)
-        }
+        engines = {}
+        proposals = {}
+
+        def prepare(index, continuation):
+            prompt = prompts[index]
+            key = tuple(prompt)
+            if key not in engines:
+                drafter = PrecomputedDrafter(prompt, continuation)
+                engines[key] = stack.enter_context(DartEngine(target, drafter))
 
         def perfect(prompt):
             return engines[tuple(prompt)].generate(prompt, diagnostic_config)
 
-        rounds = []
-        for prompt, continuation in zip(prompts, continuations):
-            output = perfect(prompt)
-            if output.token_ids != continuation or any(row.n_draft_proposed != row.n_draft_accepted for row in output.rounds):
+        def check(name, index, output):
+            if name != "perfect_draft":
+                return
+            if any(row.n_draft_proposed != row.n_draft_accepted for row in output.rounds):
                 raise ValueError("perfect-draft diagnostic failed complete acceptance")
-            rounds.append(sum(row.n_draft_proposed > 0 for row in output.rounds))
-        timing = measure_methods({**baselines, "perfect_draft": perfect}, prompts, target.device, warmup=warmup, repeats=repeats, seed=seed)
+            widths = tuple(row.n_draft_proposed for row in output.rounds)
+            if widths != proposals.setdefault(index, widths):
+                raise ValueError(f"perfect-draft proposal widths changed on prompt {index}")
+
+        timing = measure_methods(
+            {**baselines, "perfect_draft": perfect}, prompts, target.device,
+            warmup=warmup, repeats=repeats, seed=seed, on_reference=prepare, check_output=check,
+        )
+    rounds = [sum(width > 0 for width in proposals[i]) for i in range(len(prompts))]
     return {
         "scope": "offline perfect-draft diagnostic; not deployable performance",
         "excluded_cost": "precomputing correct continuations; replay lookup and verification remain timed",

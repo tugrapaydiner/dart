@@ -33,6 +33,34 @@ def test_warmup_is_excluded_and_method_order_rotates(monkeypatch):
     assert report["summary"]["dart"]["mean_ms"] == pytest.approx(10)
 
 
+def test_output_checks_use_copied_references_and_run_outside_the_timer(monkeypatch):
+    clock = 0
+    prepared, checked = [], []
+    monkeypatch.setattr(timing.time, "perf_counter", lambda: clock)
+
+    def generate(prompt):
+        nonlocal clock
+        clock += 1
+        return prompt
+
+    def prepare(index, ids):
+        prepared.append((index, ids.copy()))
+        ids.clear()
+
+    def check(name, index, output):
+        nonlocal clock
+        clock += 10
+        checked.append((name, index, output))
+
+    report = timing.measure_methods(
+        {"hf_greedy": generate}, [[1], [2]], "cpu", warmup=1, repeats=2,
+        on_reference=prepare, check_output=check,
+    )
+    assert prepared == [(0, [1]), (1, [2])]
+    assert checked.count(("hf_greedy", 0, [1])) == checked.count(("hf_greedy", 1, [2])) == 4
+    assert [row["latency_ms"] for row in report["samples"]] == [1000] * 4
+
+
 def test_two_repeats_balance_linear_timing_drift(monkeypatch):
     names = ("hf_greedy", "block", "tree", "adaptive")
     clock = [0.0]

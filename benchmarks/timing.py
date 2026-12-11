@@ -91,7 +91,11 @@ def measure_methods(
     repeats: int = 10,
     seed: int = 17,
     progress: Callable[[str], None] | None = None,
+    *,
+    on_reference: Callable[[int, list[int]], None] | None = None,
+    check_output: Callable[[str, int, list[int] | GenerationOutput], None] | None = None,
 ) -> dict:
+    """Prepare from copied reference IDs and check each preflight, warm-up and timed output outside the timer."""
     if reference not in methods:
         raise ValueError("reference method is missing")
     if not prompts or type(warmup) is not int or type(repeats) is not int or warmup < 1 or repeats < 2:
@@ -103,10 +107,15 @@ def measure_methods(
         if progress:
             progress(f"Reference outputs: {index + 1}/{len(prompts)} prompts")
     synchronize(device)
+    if on_reference is not None:
+        for index, ids in enumerate(expected):
+            on_reference(index, ids.copy())
 
     def check(name, index, output):
         if tokens(output) != expected[index]:
             raise ValueError(f"{name}: complete token mismatch on prompt {index}")
+        if check_output is not None:
+            check_output(name, index, output)
 
     for index, prompt in enumerate(prompts):
         for name, method in methods.items():
@@ -139,12 +148,13 @@ def measure_methods(
                 output = methods[name](prompts[index])
                 synchronize(device)
                 elapsed = (time.perf_counter() - start) * 1_000
+                peak = torch.cuda.max_memory_allocated(device) if cuda else 0
                 check(name, index, output)
                 samples.append({
                     "method": name, "prompt_index": index, "repeat": repeat,
                     "latency_ms": elapsed, "tokens": len(tokens(output)),
                     "output_hash": output_hash(tokens(output)),
-                    "peak_gpu_bytes": torch.cuda.max_memory_allocated(device) if cuda else 0,
+                    "peak_gpu_bytes": peak,
                 })
             if progress:
                 progress(f"Timed {len(samples)}/{repeats * len(prompts) * len(names)} samples")
