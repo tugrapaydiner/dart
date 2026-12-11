@@ -7,10 +7,11 @@ import pytest
 import torch
 from packaging.version import Version
 from transformers import LlamaConfig, LlamaForCausalLM
+from transformers.cache_utils import DynamicCache
 
 from dart.drafters.ngram import NGramDrafter
-from dart.models.replay import CudaGraphTarget
-from dart.models.target import TargetModel
+from dart.models.replay import CudaGraphTarget, _prediction_indices
+from dart.models.target import TargetModel, TargetState
 from dart.runtime.engine import DartEngine
 from dart.runtime.factory import build_target
 from dart.runtime.types import DecodeConfig
@@ -135,6 +136,49 @@ def test_guards_and_context(execution):
     target.close()
     with pytest.raises(RuntimeError, match="closed"):
         target.forward_predictions(state, [2])
+
+
+@pytest.mark.parametrize("cold,width", [(True, 1), (False, 1), (False, 3)])
+def test_static_indexed_max(tiny_target, monkeypatch, cold, width):
+    scores = torch.zeros(width, 32_000)
+    scores[0, [7, 11]] = torch.inf
+    if width > 1:
+        scores[1, [9, 13]] = torch.nan
+        scores[2].fill_(-torch.inf)
+    expected = scores.argmax(dim=-1).tolist()
+    seen = []
+    maximum = torch.max
+
+    def record(rows, *args, **kwargs):
+        if rows.data_ptr() == scores.data_ptr():
+            seen.append(rows.numel())
+        return maximum(rows, *args, **kwargs)
+
+    with closing(CudaGraphTarget(tiny_target, capacity=32, replay=False, capture_predictions=True)) as target:
+        if cold:
+            state = TargetState(DynamicCache())
+            monkeypatch.setattr(TargetModel, "_forward", lambda *a, **kw: scores)
+        else:
+            state, _ = target.prefill([5, 7])
+            monkeypatch.setattr(target, "_run_replay_block", lambda *a, **kw: scores.unsqueeze(0))
+        monkeypatch.setattr(torch, "get_num_threads", lambda: 1)
+        monkeypatch.setattr(torch, "max", record)
+        assert target.forward_predictions(state, [3] * width) == expected
+        assert seen == [scores.numel()]
+
+
+@pytest.mark.parametrize("layout", ["small", "strided", "float64", "threads"])
+def test_static_prediction_fallback(monkeypatch, layout):
+    scores = torch.arange(32_000, dtype=torch.float32).reshape(1, 1, -1)
+    if layout == "small":
+        scores = scores[..., :-1]
+    elif layout == "strided":
+        scores = scores.repeat_interleave(2, dim=-1)[..., ::2]
+    elif layout == "float64":
+        scores = scores.double()
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 2 if layout == "threads" else 1)
+    monkeypatch.setattr(torch, "max", lambda *a, **kw: pytest.fail("unexpected indexed reduction"))
+    assert torch.equal(_prediction_indices(scores), scores.argmax(dim=-1))
 
 
 def test_prediction_route_avoids_unused_logits(tiny_target, monkeypatch):

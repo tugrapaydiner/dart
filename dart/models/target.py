@@ -457,10 +457,14 @@ _TARGET_PREFILL = TargetModel.prefill
 _TARGET_FORWARD = TargetModel._forward
 
 
+def _use_indexed_max(scores: Tensor) -> bool:
+    return (type(scores) is Tensor and scores.device.type == "cpu" and scores.dtype == torch.float32
+            and scores.layout == torch.strided and scores.ndim > 0 and scores.size(-1) >= 32_000
+            and scores.stride(-1) == 1 and torch.get_num_threads() == 1)
+
+
 def _greedy_token(scores: Tensor, argmax=None) -> int:
-    if (type(scores) is Tensor and scores.ndim == 1 and scores.numel() >= 32_000
-            and scores.device.type == "cpu" and scores.dtype == torch.float32
-            and scores.layout == torch.strided and scores.stride(0) == 1 and torch.get_num_threads() == 1):
+    if _use_indexed_max(scores) and scores.ndim == 1:
         return int(torch.max(scores, dim=-1).indices.item())
     index = scores.argmax() if argmax is None else argmax(scores)
     return int(index.item())

@@ -14,10 +14,21 @@ from packaging.version import Version
 from transformers import LlamaForCausalLM
 from transformers.cache_utils import DynamicCache
 
-from dart.models.target import TargetModel, TargetState, _greedy_rollout
+from dart.models.target import (
+    TargetModel,
+    TargetState,
+    _greedy_rollout,
+    _use_indexed_max,
+)
 
 _LAYER_SETTINGS = frozenset({"variance_epsilon", "normalized_shape", "scaling", "attention_scaling",
                              "attention_dropout", "head_dim", "num_key_value_groups", "rope_type"})
+
+
+def _prediction_indices(logits):
+    if _use_indexed_max(logits):
+        return torch.max(logits, dim=-1).indices
+    return logits.argmax(dim=-1)
 
 
 def _setting_value(value):
@@ -627,7 +638,7 @@ class CudaGraphTarget(TargetModel):
                 if type(state.cache) is not DynamicCache:
                     raise ValueError("replay requires a full DynamicCache")
                 logits = super()._forward(state, input_ids, last_logits_only=last_logits_only)
-                return logits.argmax(dim=-1).tolist() if return_predictions else logits
+                return _prediction_indices(logits).tolist() if return_predictions else logits
             width = input_ids.shape[1]
             if width > self.max_block_tokens:
                 raise ValueError(f"block exceeds prepared replay size {self.max_block_tokens}")
@@ -644,7 +655,7 @@ class CudaGraphTarget(TargetModel):
                 total_len = cache.length + kept
             elif return_predictions:
                 if predictions is None:
-                    predictions = logits.argmax(dim=-1)
+                    predictions = _prediction_indices(logits)
                 output = predictions[0].tolist()
             else:
                 output = logits[0].float().clone()  # Later replays must not overwrite a caller's logits.
