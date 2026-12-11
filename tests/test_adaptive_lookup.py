@@ -225,6 +225,29 @@ def test_fan_feedback_matches_explicit_offers_at_each_width():
     assert list(hits.values()) == [2, 4, 8, 15]
 
 
+def test_first_occurrence_skips_suffix_search_after_feedback(monkeypatch):
+    searches = []
+    scan = _History._continuations
+
+    def record(history):
+        searches.append(len(history.tokens))
+        return scan(history)
+
+    monkeypatch.setattr(_History, "_continuations", record)
+    drafter = AdaptiveLookupDrafter({1: 2, 2: 0.5}, {3: 0.25})
+    drafter.after_prefill()
+    try:
+        assert drafter.propose([5, 7, 5], 1) == [7]
+        assert drafter.propose_tree([5, 7, 5, 9], 1) == DraftTree([5, 9], [-1, -1])
+        history = drafter._request.history
+        assert history.survival[None, "copy", 1] == [0, 1]
+        assert not history.pending
+        assert drafter.propose([5, 7, 5, 9, 5], 1) == [9]
+        assert searches == [3, 5]
+    finally:
+        drafter.finish_request()
+
+
 def test_cold_prompt_avoids_pending_fan_paths():
     drafter = AdaptiveLookupDrafter({1: 4}, {16: 1})
     drafter.after_prefill()

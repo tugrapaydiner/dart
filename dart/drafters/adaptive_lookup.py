@@ -271,8 +271,11 @@ class _History:
         if self.root_widths:
             self._rank_root(token, len(positions))
         self.tokens.append(token)
-        self.context, self.copies = self._copy_offers()
-        pending.extend((self.context, name, 1, paths) for name, paths in self.copies.items())
+        if len(positions) == 1:  # No earlier suffix ends in this token.
+            self.context, self.copies = (0, False), {}
+        else:
+            self.context, self.copies = self._copy_offers()
+            pending.extend((self.context, name, 1, paths) for name, paths in self.copies.items())
         self.pending = pending
 
     def _path_survival(self, name, depth):
