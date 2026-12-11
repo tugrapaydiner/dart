@@ -459,6 +459,24 @@ def test_measured_copy_lengths_stop_at_the_first_eos():
     assert drafter.propose(history, 2) == []
 
 
+@pytest.mark.parametrize("window", [8, 15])
+def test_one_suffix_pass_keeps_the_newest_longest_matches(window):
+    class Positions(list):
+        def __getitem__(self, index):
+            if isinstance(index, int) and index >= 0:
+                reads.append(index)
+            return super().__getitem__(index)
+
+    history = _History(frozenset(), window)
+    tokens = [2, 3, 4, 5, 2, 3, 4, 6, 8, 4, 7, 9, 4, 8, 2, 3, 4]
+    for token in tokens:
+        history.append(token)
+    reads = []
+    history.positions[4] = Positions(history.positions[4])
+    assert history._continuations() == (3, [tuple(tokens[7:7 + window]), tuple(tokens[3:3 + window])])
+    assert len(reads) == len(set(reads))  # A longer match can replace both shorter paths.
+
+
 def test_distinct_lookup_windows_keep_recent_paths_and_partial_tails():
     history = _History(frozenset({0}))
     cycle = [3, 1, 4, 0, 5, 9, 2, 6]

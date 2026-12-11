@@ -176,28 +176,46 @@ class _History:
         indexed = len(positions) >= 32 and positions[-1] - positions[-3] >= self.copy_window and self._indexable
         if indexed:
             positions = self._index_complete_tails(positions)
-        for length in range(min(4, len(tokens) - 1), 0, -1):
-            suffix = tokens[-length:]
-            branches = []
-            for index in range(len(positions) - 2, -1, -1):
-                end = positions[index]
-                if end < length - 1:
+        best = 0
+        branches = []
+        prefix = head = None
+        for index in range(len(positions) - 2, -1, -1):
+            end = positions[index]
+            if end + 1 < best:
+                break
+            if best == 4:  # Only a distinct path for the same suffix can still help.
+                if tokens[end - 3:end] == prefix and tokens[end + 1:end + 9] != head:
+                    branches.append(tuple(tokens[end + 1:end + 1 + self.copy_window]))
+                    return best, branches
+                continue
+            length = 1  # The position list already matches the last token.
+            while length < 4 and length <= end and tokens[end - length] == tokens[-1 - length]:
+                length += 1
+            if length > best:
+                best = length
+                branches.clear()
+                if best == 4:
+                    prefix = tokens[-4:-1]
+                    head = tokens[end + 1:end + 9]
+            if length < best or len(branches) == 2:
+                continue
+            path = tuple(tokens[end + 1:end + 1 + self.copy_window])
+            if not branches or path[:8] != branches[0][:8]:
+                branches.append(path)
+        if indexed:
+            for length in range(4, 0, -1):
+                if length < best:
                     break
-                if tokens[end - length + 1:end + 1] != suffix:
+                older = self._tails.get(tuple(tokens[-length:]), ())
+                if not older:
                     continue
-                path = tuple(tokens[end + 1:end + 1 + self.copy_window])
-                if not branches or path[:8] != branches[0][:8]:
-                    branches.append(path)
-                    if len(branches) == 2:
-                        break
-            if indexed and len(branches) < 2:
-                older = self._tails.get(tuple(suffix), ())
-                if branches and len(branches[0]) >= 8 and older and branches[0][:8] == older[0][:8]:
+                if length > best:
+                    return length, list(older)
+                if branches[0][:8] == older[0][:8]:
                     older = older[1:]
                 branches.extend(older[:2 - len(branches)])
-            if branches:
-                return length, branches
-        return 0, []
+                break
+        return best, branches
 
     def _copy_offers(self):
         length, branches = self._continuations()
