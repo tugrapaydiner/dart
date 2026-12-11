@@ -43,6 +43,38 @@ def write_report(path, data):
     return path
 
 
+def test_entropy_free_eager_report_round_trip(tmp_path):
+    path, again = tmp_path / "check.json", tmp_path / "again.json"
+    args = ["check", "--synthetic", "--state"]
+    assert cli.main([*args, "--no-entropy", "--out", str(path)]) == 0
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["schema"] == "dart-synthetic-state-check-v3"
+    assert data["execution"] == {"backend": "eager", "compute_entropy": False}
+    assert "--no-entropy" in data["reproduce"]
+    assert cli.main([*args, "--replay", str(path), "--out", str(again)]) == 0
+    assert load_state_replay(again).compute_entropy is False
+    assert json.loads(again.read_text(encoding="utf-8"))["steps"] == data["steps"]
+
+
+@pytest.mark.parametrize("settings", [{}, {"compute_entropy": 0}, {"compute_entropy": "false"}])
+def test_replay_requires_an_explicit_boolean_in_v3(tmp_path, settings):
+    data = record()
+    data.update(schema="dart-synthetic-state-check-v3", execution={"backend": "eager", **settings})
+    with pytest.raises(ValueError, match="compute_entropy"):
+        load_state_replay(write_report(tmp_path / "bad.json", data))
+
+
+def test_legacy_replay_cannot_disable_entropy(tmp_path, monkeypatch):
+    path = write_report(tmp_path / "legacy.json", record())
+    assert load_state_replay(path).compute_entropy is True
+    monkeypatch.setattr(synthetic, "_synthetic_models", lambda *a: pytest.fail("built a model"))
+    with pytest.raises(SystemExit) as error:
+        cli.main(["check", "--synthetic", "--state", "--no-entropy", "--replay", str(path)])
+    assert error.value.code == 2
+    with pytest.raises(ValueError, match="compute_entropy"):
+        synthetic.run_synthetic_state_check(compute_entropy=0)
+
+
 def test_real_rollback_failure_is_reduced_replayed_and_removed_by_fix(tmp_path, monkeypatch, capsys):
     path = tmp_path / "reduced.json"
     with monkeypatch.context() as fault:
@@ -144,6 +176,7 @@ def test_unreadable_and_oversized_reports_are_rejected(tmp_path, raw):
     ["--synthetic", "--reduce"], ["--model", "unused", "--reduce"],
     ["--synthetic", "--replay", "unused"], ["--model", "unused", "--replay", "unused"],
     ["--synthetic", "--replay", ""],
+    ["--synthetic", "--no-entropy"], ["--model", "unused", "--no-entropy"],
     ["--synthetic", "--state", "--reduce", "1"], ["--synthetic", "--state", "--reduce", "33"],
     ["--synthetic", "--state", "--replay", "unused", "--seed", "17"],
 ])

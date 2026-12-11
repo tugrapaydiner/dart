@@ -28,6 +28,8 @@ def _parser() -> argparse.ArgumentParser:
     source.add_argument("--model", help="existing local Supra-50M model directory")
     source.add_argument("--synthetic", action="store_true", help="check tiny random CPU models; no download or default report")
     check.add_argument("--state", action="store_true", help="check interleaved request caches; requires --synthetic")
+    check.add_argument("--no-entropy", action="store_true",
+                       help="verify blocks and trees without entropy in synthetic state checks")
     check.add_argument("--execution", choices=("eager", "static"),
                        help="synthetic CPU backend; defaults to eager, or the saved backend with --replay")
     check.add_argument("--reduce", type=int, nargs="?", const=32, metavar="N",
@@ -268,6 +270,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--execution requires --synthetic")
         if args.command == "check" and args.state and not args.synthetic:
             raise ValueError("--state requires --synthetic")
+        if args.command == "check" and args.no_entropy and not args.state:
+            raise ValueError("--no-entropy requires --synthetic --state")
         if args.command == "check" and (args.replay is not None or args.reduce is not None) and not (args.synthetic and args.state):
             raise ValueError("--replay and --reduce require --synthetic --state")
         if args.command == "check" and args.synthetic:

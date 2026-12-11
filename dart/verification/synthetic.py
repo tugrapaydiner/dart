@@ -274,7 +274,7 @@ def _bounded_state_operations(operations):
 
 def run_synthetic_state_check(
     seed: int = 17, *, operations: Sequence[StateOperation] | None = None,
-    execution: str = "eager",
+    execution: str = "eager", compute_entropy: bool = True,
 ) -> StateSequenceCheck:
     """Check every live cache against independent HF state, without a checkpoint.
 
@@ -282,13 +282,15 @@ def run_synthetic_state_check(
     workspace after the check. Neither CPU mode validates CUDA graph capture.
     """
     synthetic_execution_config(execution)
+    if type(compute_entropy) is not bool:
+        raise ValueError("compute_entropy must be a boolean")
     _generator(seed)
     operations = _bounded_state_operations(synthetic_state_operations(seed, execution=execution)
                                            if operations is None else operations)
     target, reference = _synthetic_models(seed)
     with ExitStack() as cleanup:
         target = _execution_target(target, execution, cleanup)
-        return check_state_sequence(target, reference, operations)
+        return check_state_sequence(target, reference, operations, compute_entropy=compute_entropy)
 
 
 def run_synthetic_check(

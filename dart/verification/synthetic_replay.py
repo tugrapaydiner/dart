@@ -21,6 +21,7 @@ class StateReplay:
     source_sha256: str
     selection: str
     execution: str = "eager"
+    compute_entropy: bool = True
 
 
 def load_state_replay(path: str | Path) -> StateReplay:
@@ -37,11 +38,13 @@ def load_state_replay(path: str | Path) -> StateReplay:
         data = json.loads(raw)
         if not isinstance(data, dict) or data.get("schema") not in {
             "dart-synthetic-state-check-v1", "dart-synthetic-state-check-v2",
+            "dart-synthetic-state-check-v3",
         }:
             raise ValueError("expected a synthetic state report")
+        compute_entropy = True
         if data["schema"] == "dart-synthetic-state-check-v1":
             if "execution" in data:
-                raise ValueError("execution settings require a v2 synthetic report")
+                raise ValueError("execution settings require a v2 or newer synthetic report")
             execution = "eager"
         else:
             saved = data["execution"]
@@ -49,6 +52,11 @@ def load_state_replay(path: str | Path) -> StateReplay:
                 raise ValueError("invalid synthetic execution settings")
             execution = saved.get("backend")
             expected = synthetic.synthetic_execution_config(execution)
+            if data["schema"] == "dart-synthetic-state-check-v3":
+                compute_entropy = saved.get("compute_entropy")
+                if type(compute_entropy) is not bool:
+                    raise ValueError("synthetic execution requires a boolean compute_entropy")
+                expected["compute_entropy"] = compute_entropy
             if saved != expected or any(type(saved[key]) is not type(value) for key, value in expected.items()):
                 raise ValueError("synthetic replay requires fixed execution settings")
         seed = data["seed"]
@@ -81,7 +89,7 @@ def load_state_replay(path: str | Path) -> StateReplay:
         operations = synthetic._bounded_state_operations(tuple(StateOperation(**row) for row in rows))
     except (KeyError, TypeError, RecursionError) as error:
         raise ValueError("invalid synthetic replay report") from error
-    return StateReplay(seed, operations, hashlib.sha256(raw).hexdigest(), selection, execution)
+    return StateReplay(seed, operations, hashlib.sha256(raw).hexdigest(), selection, execution, compute_entropy)
 
 
 def reduce_state_check(
@@ -103,6 +111,9 @@ def reduce_state_check(
         if initial:
             initial = False
             return initial_failure  # The supplied report already checked this case.
-        return failure_key(synthetic.run_synthetic_state_check(seed, operations=candidate, execution=execution))
+        checked = synthetic.run_synthetic_state_check(
+            seed, operations=candidate, execution=execution, compute_entropy=report.compute_entropy,
+        )
+        return failure_key(checked)
 
     return reduce_failure(operations, evaluate, max_evaluations=max_evaluations)

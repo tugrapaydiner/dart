@@ -83,6 +83,28 @@ def test_static_cli_preserves_rng_threads_and_writes_only_on_request(tmp_path, m
         assert cli.main(['check', '--synthetic', '--state', '--replay', str(path)]) == 0
 
 
+def test_entropy_free_replay_keeps_prediction_fault_during_reduction(tmp_path, monkeypatch):
+    path = tmp_path / 'prediction.json'
+    args = ['check', '--synthetic', '--state', '--execution', 'static']
+    predictions = CudaGraphTarget.forward_predictions
+
+    def faulty(self, state, tokens):
+        return [(token + 1) % synthetic.VOCAB_SIZE for token in predictions(self, state, tokens)]
+
+    with monkeypatch.context() as fault:
+        fault.setattr(CudaGraphTarget, 'forward_predictions', faulty)
+        assert cli.main(args) == 0
+        assert cli.main([*args, '--no-entropy', '--reduce', '16', '--out', str(path)]) == 1
+        data = json.loads(path.read_text(encoding='utf-8'))
+        reduction = data['reduction']
+        assert reduction['reproduced'] and reduction['failure'] == reduction['final_failure']
+        saved = load_state_replay(path)
+        assert saved.execution == 'static' and saved.compute_entropy is False
+        assert saved.selection == 'reduced' and len(saved.operations) < len(data['steps'])
+        assert cli.main(data['reproduce'][1:]) == 1
+    assert cli.main(data['reproduce'][1:]) == 0
+
+
 def test_static_failure_reduction_and_saved_replay_keep_the_backend(tmp_path, monkeypatch):
     path = tmp_path / 'reduced.json'
     closed, close = [], CudaGraphTarget.close

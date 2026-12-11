@@ -84,6 +84,7 @@ class StateStepCheck:
 @dataclass(frozen=True)
 class StateSequenceCheck:
     steps: tuple[StateStepCheck, ...]
+    compute_entropy: bool = True
 
     @property
     def passed(self) -> bool:
@@ -227,4 +228,4 @@ def check_state_sequence(target, reference_model, operations: Sequence[StateOper
             except Exception as error:
                 failures.append(StateFailure(name, CheckFailure("cache_error", detail=f"{type(error).__name__}: {error}")))
         steps.append(StateStepCheck(operation, tuple(states), tuple(failures)))
-    return StateSequenceCheck(tuple(steps))
+    return StateSequenceCheck(tuple(steps), compute_entropy=compute_entropy)

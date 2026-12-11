@@ -34,6 +34,10 @@ def _output_summary(report, seed, execution="eager"):
 def _state_summary(report, seed, execution="eager"):
     total, failed = len(report.steps), sum(not step.passed for step in report.steps)
     label = "CPU static" if execution == "static" else "CPU"
+    schema = 2 if execution == "static" else 1
+    if not report.compute_entropy:
+        label += " (no entropy)"
+        schema = 3
     print(f"Synthetic {label} state check: {total - failed}/{total} steps passed (seed {seed}).")
     failures = [(index, step.operation.request, item) for index, step in enumerate(report.steps, 1)
                 for item in step.failures]
@@ -42,7 +46,7 @@ def _state_summary(report, seed, execution="eager"):
     if len(failures) > 5:
         print(f"{len(failures) - 5} more failures; use --out to save the full report.")
     return {
-        "schema": f"dart-synthetic-state-check-v{2 if execution == 'static' else 1}",
+        "schema": f"dart-synthetic-state-check-v{schema}",
         "scope": f"tiny CPU {execution} request-state checks",
         "reference": "native HF forward and greedy",
         "summary": {"steps": total, "passed": total - failed, "failed": failed,
@@ -79,7 +83,12 @@ def run_synthetic(args) -> int:
     execution = replay.execution if replay is not None else (args.execution or "eager")
     if args.execution is not None and args.execution != execution:
         raise ValueError("--execution cannot override the saved replay backend")
+    compute_entropy = replay.compute_entropy if replay is not None else not args.no_entropy
+    if args.no_entropy and compute_entropy:
+        raise ValueError("--no-entropy cannot override the saved replay mode")
     options = {"execution": execution} if execution != "eager" else {}
+    if not compute_entropy:
+        options["compute_entropy"] = False
     threads = torch.get_num_threads()
     try:
         torch.set_num_threads(1)
@@ -88,13 +97,15 @@ def run_synthetic(args) -> int:
         else:
             check = run_synthetic_state_check if args.state else run_synthetic_check
             report = check(seed, **options)
-        reduction = (reduce_state_check(report, seed, max_evaluations=args.reduce, **options)
+        reduction = (reduce_state_check(report, seed, max_evaluations=args.reduce, execution=execution)
                      if args.reduce is not None else None)
     finally:
         torch.set_num_threads(threads)
     summary = _state_summary(report, seed, execution) if args.state else _output_summary(report, seed, execution)
-    if execution != "eager":
+    if execution != "eager" or not compute_entropy:
         summary["execution"] = synthetic_execution_config(execution)
+        if not compute_entropy:
+            summary["execution"]["compute_entropy"] = False
     if replay is not None:
         summary["replay"] = {"source_sha256": replay.source_sha256, "selection": replay.selection}
     if reduction is not None:
@@ -115,6 +126,7 @@ def run_synthetic(args) -> int:
                          "torch": version("torch"), "transformers": version("transformers")},
             "reproduce": ["dart", "check", "--synthetic", *(["--state"] if args.state else []),
                           *(["--execution", execution] if execution != "eager" else []),
+                          *(["--no-entropy"] if not compute_entropy else []),
                           "--seed", str(seed)],
         }
         if replay is not None or reduction is not None:
