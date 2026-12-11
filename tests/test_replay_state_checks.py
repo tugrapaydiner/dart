@@ -13,6 +13,7 @@ from dart.verification.state_checks import (
     _cache_failures,
     _cache_pairs,
     check_verifier_state,
+    compare_verifier_states,
 )
 from dart.verification.state_sequences import StateOperation as Op
 from dart.verification.state_sequences import check_state_sequence
@@ -64,12 +65,57 @@ def test_reader_rejects_invalid_prefix_length(length):
 
 
 @cpu_static
+@pytest.mark.parametrize("verifier", ["block", "tree"])
+def test_entropy_free_checks_detect_wrong_predictions(execution, monkeypatch, verifier):
+    base, target = execution
+    reference = copy.deepcopy(base.model)
+    case = round_case(reference)
+    predict = target.forward_predictions
+
+    def wrong_first(state, tokens):
+        ids = predict(state, tokens)
+        ids[0] = (ids[0] + 1) % reference.config.vocab_size
+        return ids
+
+    monkeypatch.setattr(target, "forward_predictions", wrong_first)
+    assert check_verifier_state(target, reference, case, verifier=verifier).passed
+    report = check_verifier_state(target, reference, case, verifier=verifier, compute_entropy=False)
+    assert "committed" in {failure.kind for failure in report.failures}
+    results = compare_verifier_states({"static": target, "eager": base}, reference, case,
+                                      verifier=verifier, compute_entropy=False)
+    assert results["static"] == report
+    assert results["eager"].passed
+
+    parents = case.parents if verifier == "tree" else ()
+    steps = [Op("a", "prefill", case.prefix), Op("b", "prefill", (11, 12)),
+             Op("a", verifier, (case.pending, *case.drafts), parents), Op("b", "forward", (13,))]
+    sequence = check_state_sequence(target, reference, steps, compute_entropy=False)
+    assert any(f.request == "a" and f.failure.kind == "committed" for f in sequence.steps[2].failures)
+    assert all(f.request != "b" for step in sequence.steps for f in step.failures)
+
+
+@cpu_static
+def test_entropy_free_checks_validate_before_inference(execution, monkeypatch):
+    base, target = execution
+    reference = copy.deepcopy(base.model)
+    case = round_case(reference)
+    monkeypatch.setattr(reference, "forward", lambda *a, **kw: pytest.fail("ran reference"))
+    with pytest.raises(ValueError, match="compute_entropy"):
+        check_verifier_state(target, reference, case, compute_entropy=0)
+    with pytest.raises(ValueError, match="compute_entropy"):
+        compare_verifier_states({"static": target}, reference, case, compute_entropy=None)
+    with pytest.raises(ValueError, match="compute_entropy"):
+        check_state_sequence(target, reference, [Op("a", "prefill", case.prefix)], compute_entropy="false")
+
+
+@cpu_static
 @pytest.mark.parametrize("rejection", [0, 1, 2, 3, None])
-def test_real_static_rounds_match_independent_hf_cache(execution, rejection):
+@pytest.mark.parametrize("compute_entropy", [True, False])
+def test_real_static_rounds_match_independent_hf_cache(execution, rejection, compute_entropy):
     base, target = execution
     reference = copy.deepcopy(base.model)
     case = round_case(reference, rejection)
-    result = check_verifier_state(target, reference, case, verifier="block")
+    result = check_verifier_state(target, reference, case, verifier="block", compute_entropy=compute_entropy)
     assert result.passed, result.failures
     assert result.actual == result.expected
     assert result.cache_length == result.expected_cache_length

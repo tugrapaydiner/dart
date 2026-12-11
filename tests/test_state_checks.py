@@ -303,8 +303,8 @@ def test_boolean_tokens_cannot_pass_as_integer_ids(models, monkeypatch):
     case = sample(models)
     verify = state_checks.verify_tree_greedy
 
-    def bool_tokens(*args):
-        result = verify(*args)
+    def bool_tokens(*args, **kwargs):
+        result = verify(*args, **kwargs)
         result.committed = [False] * len(result.committed)
         return result
 

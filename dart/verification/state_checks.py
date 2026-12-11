@@ -304,10 +304,12 @@ def _result_failures(result, expected, accepted, draft_count, eos):
     return failures
 
 
-def _validate_state_check(case, verifier, atol, rtol, inspect_tree):
+def _validate_state_check(case, verifier, atol, rtol, inspect_tree, compute_entropy):
     if not case.prefix:
         raise InvalidCheckCase("standalone round checks need a nonempty prefill prefix")
     _validate_tolerances(atol, rtol)
+    if type(compute_entropy) is not bool:
+        raise ValueError("compute_entropy must be a boolean")
     if type(inspect_tree) is not bool or (inspect_tree and verifier != "tree"):
         raise ValueError("inspect_tree must be boolean and requires the tree verifier")
     if inspect_tree and len(case.drafts) > 32:
@@ -324,6 +326,7 @@ def check_verifier_state(
     atol: float = 2e-6,
     rtol: float = 2e-5,
     inspect_tree: bool = False,
+    compute_entropy: bool = True,
 ) -> RoundCheck:
     """Check one real round, cache values, and one subsequent target step.
 
@@ -334,14 +337,17 @@ def check_verifier_state(
     Reference errors propagate; candidate exceptions are reported as failures.
     inspect_tree checks every packed row in a separate pass, including rejected
     branches, with at most 32 draft nodes. Each reference branch is run separately.
+    Set compute_entropy=False to exercise entropy-free verification, including
+    compact predictions when the target and proposal support them.
     """
-    _validate_state_check(case, verifier, atol, rtol, inspect_tree)
+    _validate_state_check(case, verifier, atol, rtol, inspect_tree, compute_entropy)
     expected, accepted = _round_expectation(target, reference_model, case, verifier)
     cached_tokens = (*case.prefix, case.pending, *expected[:-1])
     reference_cache, hidden = _round_cache(reference_model, cached_tokens, getattr(target, "record_hidden", False))
     reference_next = _reference_forward(reference_model, (*cached_tokens, expected[-1]))
     return _check_round_state(target, reference_model, case, verifier, expected, accepted,
-                              reference_cache, hidden, reference_next, atol, rtol, inspect_tree)
+                              reference_cache, hidden, reference_next, atol, rtol, inspect_tree,
+                              compute_entropy=compute_entropy)
 
 
 @torch.inference_mode()
@@ -354,6 +360,7 @@ def compare_verifier_states(
     atol: float = 2e-6,
     rtol: float = 2e-5,
     inspect_tree: bool = False,
+    compute_entropy: bool = True,
 ) -> dict[str, RoundCheck]:
     """Check named implementations using one set of native round references.
 
@@ -362,6 +369,7 @@ def compare_verifier_states(
     All candidates are validated before inference. Native generation, the two
     full-prefix cache forwards and each inspected branch reference are shared within the call.
     Each candidate still runs and checks its own packed forward, including rejected branches.
+    compute_entropy selects the same verification mode for every candidate.
     Reference errors abort; candidate exceptions remain individual failures.
     """
     if not isinstance(candidates, Mapping):
@@ -369,7 +377,7 @@ def compare_verifier_states(
     candidates = dict(candidates)
     if not candidates or any(not isinstance(name, str) or not name for name in candidates):
         raise ValueError("provide at least one named candidate")
-    _validate_state_check(case, verifier, atol, rtol, inspect_tree)
+    _validate_state_check(case, verifier, atol, rtol, inspect_tree, compute_entropy)
     for target in candidates.values():
         _round_parameters(target, reference_model, case, verifier)
     first = next(iter(candidates.values()))
@@ -384,12 +392,14 @@ def compare_verifier_states(
         _round_parameters(target, reference_model, case, verifier)  # Recheck before each candidate runs.
         results[name] = _check_round_state(target, reference_model, case, verifier, expected, accepted,
                                            reference_cache, hidden if name in recording else None,
-                                           reference_next, atol, rtol, inspect_tree, tree_rows)
+                                           reference_next, atol, rtol, inspect_tree, tree_rows,
+                                           compute_entropy=compute_entropy)
     return results
 
 
 def _check_round_state(target, reference_model, case, verifier, expected, accepted,
-                       reference_cache, hidden, reference_next, atol, rtol, inspect_tree, tree_rows=None):
+                       reference_cache, hidden, reference_next, atol, rtol, inspect_tree, tree_rows=None, *,
+                       compute_entropy):
     cached_tokens = (*case.prefix, case.pending, *expected[:-1])
     failures, checked = [], 0
     if inspect_tree:
@@ -398,9 +408,10 @@ def _check_round_state(target, reference_model, case, verifier, expected, accept
     try:
         state, _ = target.prefill(list(case.prefix))
         if verifier == "tree":
-            result = verify_tree_greedy(target, state, case.pending, DraftTree(list(case.drafts), list(case.parents)))
+            tree = DraftTree(list(case.drafts), list(case.parents))
+            result = verify_tree_greedy(target, state, case.pending, tree, compute_entropy=compute_entropy)
         else:
-            result = verify_block_greedy(target, state, case.pending, list(case.drafts))
+            result = verify_block_greedy(target, state, case.pending, list(case.drafts), compute_entropy=compute_entropy)
         actual, length = tuple(result.committed), int(state.seq_len)
         failures.extend(_result_failures(result, expected, accepted, len(case.drafts), target.eos_token_ids))
         failures.extend(_hidden_failures(target, result, hidden, atol=atol, rtol=rtol))

@@ -1,16 +1,14 @@
 from dataclasses import replace
-from functools import partial
 
 import pytest
 import torch
 
 from dart.runtime.engine import DartEngine
 from dart.runtime.types import DecodeConfig
-from dart.verification import state_checks
 from dart.verification.differential import GenerationCase, hf_decoder
 from dart.verification.state_checks import RoundCase, check_verifier_state
 from dart.verification.synthetic import _ProbeDrafter, _synthetic_models
-from dart.verification.tree_verify import DraftTree, verify_tree_greedy
+from dart.verification.tree_verify import DraftTree
 
 
 @pytest.fixture
@@ -43,9 +41,8 @@ def setup_case(models, rejection, reverse):
 def check_without_entropy(models, case, monkeypatch):
     expected = check_verifier_state(*models, case, verifier='tree', inspect_tree=True)
     assert expected.passed, expected.failures
-    monkeypatch.setattr(state_checks, 'verify_tree_greedy', partial(verify_tree_greedy, compute_entropy=False))
     monkeypatch.setattr(torch, 'softmax', lambda *a, **k: pytest.fail('computed unused entropy'))
-    actual = check_verifier_state(*models, case, verifier='tree', inspect_tree=True)
+    actual = check_verifier_state(*models, case, verifier='tree', inspect_tree=True, compute_entropy=False)
     assert actual.passed, actual.failures
     assert actual.actual == expected.actual and actual.cache_length == expected.cache_length
     assert actual.tree_rows_checked == len(case.drafts) + 1

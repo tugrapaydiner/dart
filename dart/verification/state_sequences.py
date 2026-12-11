@@ -110,19 +110,22 @@ def _validate_operations(operations):
 
 @torch.inference_mode()
 def check_state_sequence(target, reference_model, operations: Sequence[StateOperation], *,
-                         atol: float = 2e-6, rtol: float = 2e-5) -> StateSequenceCheck:
+                         atol: float = 2e-6, rtol: float = 2e-5, compute_entropy: bool = True) -> StateSequenceCheck:
     """Check interleaving, rollback and release/reuse with independent HF state.
 
     A block/tree operation takes pending first, then drafts. An expected error
     must leave all live states unchanged. Unexpected errors remain failures;
     later operations still run so recovery can be inspected. Release drops the
     request state; it does not call a backend's close method. No files are written.
+    compute_entropy applies to all block and tree operations in the sequence.
     """
     if not isinstance(operations, Sequence) or not 1 <= len(operations) <= 64:
         raise InvalidCheckCase("provide a sequence of between 1 and 64 operations")
     operations = tuple(operations)
     _validate_operations(operations)
     _validate_tolerances(atol, rtol)
+    if type(compute_entropy) is not bool:
+        raise ValueError("compute_entropy must be a boolean")
     if target.model is reference_model or target.model.training or reference_model.training:
         raise ValueError("use separate eval-mode target and reference models")
     _check_reference_storage(target.model, reference_model)
@@ -184,10 +187,12 @@ def check_state_sequence(target, reference_model, operations: Sequence[StateOper
                 elif action == "crop":
                     target.crop(states[request], operation.length)
                 elif action == "block":
-                    result = verify_block_greedy(target, states[request], operation.tokens[0], list(operation.tokens[1:]))
+                    result = verify_block_greedy(target, states[request], operation.tokens[0],
+                                                 list(operation.tokens[1:]), compute_entropy=compute_entropy)
                 else:
                     tree = DraftTree(list(operation.tokens[1:]), list(operation.parents))
-                    result = verify_tree_greedy(target, states[request], operation.tokens[0], tree)
+                    result = verify_tree_greedy(target, states[request], operation.tokens[0], tree,
+                                                compute_entropy=compute_entropy)
             except Exception as error:
                 if type(error).__name__ != operation.expect_error:
                     record("exception", f"{type(error).__name__}: {error}")
