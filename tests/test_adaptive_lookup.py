@@ -181,6 +181,32 @@ def test_measured_root_layout_fits_with_more_tokens_available(width):
     assert drafter.propose(tokens, 1) == []
 
 
+@pytest.mark.parametrize("cap, width, scored", [(8, 4, ["roots4"]), (12, 11, ["roots4", "roots11"])])
+def test_root_price_bound_skips_losing_widths(monkeypatch, cap, width, scored):
+    seen = []
+    score = _History.cost_per_token
+
+    def record(history, name, depth, cost):
+        seen.append(name)
+        return score(history, name, depth, cost)
+
+    monkeypatch.setattr(_History, "cost_per_token", record)
+    layouts = [{"parents": [-1] * 11, "outcomes": {0: 0.72, 1: 0.7}}]
+    prices = {16: 0.1, 8: 0.8, 5: 0.8, 3: 1.1}  # Four roots win the tie with seven.
+    drafter = AdaptiveLookupDrafter({1: 1}, prices, tree_layouts=layouts)
+    tokens = list(range(20))
+    tree = drafter.propose_tree(tokens, 1, max_nodes=cap)
+    assert tree == DraftTree(tokens[-width:][::-1], [-1] * width)
+    assert seen == scored
+
+
+def test_root_price_bound_keeps_wider_hits():
+    tokens = [1, 2, 3, 4, 5, 6, 1, 7, 2, 8, 3, 9]
+    drafter = AdaptiveLookupDrafter({1: 1}, {16: 0.1, 9: 1.15, 3: 1})
+    tree = drafter.propose_tree(tokens, 1, max_nodes=8)
+    assert tree == DraftTree([3, 2, 1, 9, 8, 7, 6, 5], [-1] * 8)
+
+
 def test_measured_root_layout_competes_with_other_shapes():
     tokens = list(range(12))
     ranked = tokens[::-1]

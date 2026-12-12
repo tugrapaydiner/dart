@@ -484,7 +484,13 @@ class AdaptiveLookupDrafter:
 
         best = (self._block[1], 1)
         choice = ()
+        root_bound = None
+        if not history.context[0] and allow_tree and len(self._root_widths) > 1:
+            widest = next(reversed(self._root_widths))
+            root_bound = history.expected_advance(widest, 1)  # Wider fans include every narrower hit.
         for name, depth, nodes, paths, cost in self._priced_shapes(history, max_tokens, max_nodes, allow_tree):
+            if root_bound is not None and not isinstance(cost, tuple) and cost / root_bound >= best[0]:
+                continue  # Root widths grow in order, so ties cannot win.
             rank = (history.cost_per_token(name, depth, cost), nodes + 1)
             if rank < best:
                 best, choice = rank, paths
