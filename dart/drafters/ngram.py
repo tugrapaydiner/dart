@@ -17,8 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterator
 from numbers import Integral
 
-from dart.runtime.types import VerifyResult
-from dart.verification.tree_verify import DraftTree
+from dart.runtime.types import DraftTree, VerifyResult
 
 _RECENT_WINDOW = 32
 

@@ -11,7 +11,7 @@ from numbers import Real
 from sys import float_info
 from threading import local
 
-from dart.verification.tree_verify import DraftTree
+from dart.runtime.types import DraftTree
 
 _MAX_ROOTS = 15
 _PAIR_DEPTH = 4

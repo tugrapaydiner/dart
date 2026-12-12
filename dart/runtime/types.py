@@ -22,6 +22,7 @@ exactly the K=0 case of the same code path.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Literal, Optional
 
@@ -100,6 +101,116 @@ class DecodeConfig:
             or any(not isinstance(lane, str) for lane in self.allowed_lanes)
         ):
             raise ValueError("allowed_lanes must be a list of names or None")
+
+
+def _check_parent(index: int, parent: int) -> None:
+    if type(parent) is not int or not -1 <= parent < index:
+        raise ValueError(f"node {index}: parent {parent} must be -1 or a preceding index")
+
+
+@dataclass
+class DraftTree:
+    """Packed draft tree.  ``parent[i]`` is the index of node i's parent
+    (-1 = child of the committed prefix).  Parents must precede children
+    in the packing (topological order)."""
+
+    tokens: list[int]
+    parent: list[int]
+
+    def __post_init__(self) -> None:
+        self._check_size()
+        for index, parent in enumerate(self.parent):
+            _check_parent(index, parent)
+
+    def _check_size(self) -> None:
+        if len(self.tokens) != len(self.parent):
+            raise ValueError("tokens and parent must have equal length")
+
+    def __len__(self) -> int:
+        return len(self.tokens)
+
+    @property
+    def depths(self) -> list[int]:
+        self._check_size()
+        depths: list[int] = []
+        for index, parent in enumerate(self.parent):
+            _check_parent(index, parent)
+            depths.append(0 if parent < 0 else depths[parent] + 1)
+        return depths
+
+    def truncate(self, max_tokens: int, *, max_nodes: int | None = None) -> "DraftTree":
+        """Keep nodes within the depth budget, in packing order, up to the node limit."""
+        self._check_size()
+        if max_nodes is not None and (type(max_nodes) is not int or max_nodes < 0):
+            raise ValueError("max_nodes must be a nonnegative integer")
+        count = len(self) if max_nodes is None else min(len(self), max_nodes)
+        if max_tokens >= count:
+            if count == len(self):
+                for index, parent in enumerate(self.parent):
+                    _check_parent(index, parent)
+            return self.limit(count)  # A path cannot be longer than the number of kept nodes.
+        if max_tokens <= 0:
+            return DraftTree([], []) if self.tokens else self
+
+        slots = {-1: (-1, 0)}  # Packed parent and depth of its children.
+        parents = []
+        for index, parent in enumerate(self.parent):
+            _check_parent(index, parent)
+            kept_parent = slots.get(parent)
+            if kept_parent is None or not kept_parent[1] < max_tokens:
+                continue
+            new_parent, depth = kept_parent
+            slots[index] = (len(parents), depth + 1)
+            parents.append(new_parent)
+            if len(parents) == count:
+                break
+        if len(parents) == len(self):
+            return self
+        return DraftTree([self.tokens[i] for i in slots if i != -1], parents)
+
+    def limit(self, max_nodes: int) -> "DraftTree":
+        """Keep the first ``max_nodes`` packed nodes; parents precede children."""
+        if len(self.tokens) <= max_nodes:
+            return self
+        return DraftTree(self.tokens[:max_nodes], self.parent[:max_nodes])
+
+    @classmethod
+    def chain(cls, tokens: list[int]) -> "DraftTree":
+        """A linear block as a degenerate tree (parent = previous node)."""
+        return cls(list(tokens), [i - 1 for i in range(len(tokens))])
+
+    @classmethod
+    def from_branches(cls, branches: Iterable[Iterable[int]], *, max_nodes: int | None = None) -> "DraftTree":
+        """Pack independent candidate continuations, sharing common prefixes.
+
+        Branches that start with the same tokens share nodes (a trie), so
+        proposing [[a, b], [a, c]] costs three packed nodes, not four.
+        With a node limit, stop reading branches as soon as the tree is full.
+        """
+        if max_nodes is not None:
+            if type(max_nodes) is not int or max_nodes < 0:
+                raise ValueError("max_nodes must be a nonnegative integer")
+            if max_nodes == 0:
+                return cls([], [])
+        tokens: list[int] = []
+        parent: list[int] = []
+        # trie: (parent_idx, token) -> node_idx
+        seen: dict[tuple[int, int], int] = {}
+        for branch in branches:
+            p = -1
+            for tok in branch:
+                token = int(tok)
+                key = (p, token)
+                idx = seen.get(key)
+                if idx is None:
+                    tokens.append(token)
+                    parent.append(p)
+                    if len(tokens) == max_nodes:
+                        return cls(tokens, parent)
+                    idx = len(tokens) - 1
+                    seen[key] = idx
+                p = idx
+        return cls(tokens, parent)
 
 
 @dataclass

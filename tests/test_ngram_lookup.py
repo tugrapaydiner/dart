@@ -1,9 +1,35 @@
 import random
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
+import dart
 from dart.drafters.ngram import NGramDrafter
 from dart.verification.tree_verify import DraftTree
+
+
+def test_lookup_without_torch():
+    script = """
+import pickle
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from dart.drafters.adaptive_lookup import AdaptiveLookupDrafter
+from dart.drafters.ngram import NGramDrafter
+
+tokens = [1, 2, 3, 1, 4, 5, 1]
+adaptive = AdaptiveLookupDrafter({1: 2, 3: 1}, {5: 0.01})
+tree = adaptive.propose_tree(tokens, 2)
+assert tree.tokens == [4, 5, 2, 3]
+assert tree.parent == [-1, 0, -1, 2]
+assert tree == NGramDrafter().propose_tree(tokens, 2)
+assert pickle.loads(pickle.dumps(tree)) == tree
+assert "torch" not in sys.modules and "transformers" not in sys.modules
+"""
+    root = Path(dart.__file__).resolve().parents[1]
+    subprocess.run([sys.executable, "-I", "-S", "-c", script, str(root)], check=True, timeout=15)
 
 
 def reference_branches(sequence, budget, minimum, maximum, scan, width):
