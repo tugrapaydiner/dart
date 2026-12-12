@@ -325,13 +325,15 @@ def check_forward_paths(target, reference_model, prefix: Sequence[int], tokens: 
 
 @torch.inference_mode()
 def check_greedy_reference(model, case: GenerationCase, token_ids: Sequence[int], *,
+                           eos_token_ids: Sequence[int] | None = None,
                            atol: float = 2e-6, rtol: float = 2e-5) -> ForwardComparison:
     """Check a saved greedy output against full and tokenwise HF forwards.
 
     Supply an idle eval model and the generated IDs without the prompt. The
     output must end at EOS or the budget. Check each winner, every score and
     the final cache before the last token. Score indices start at the first
-    generated token. No candidate runs and no model outputs are retained.
+    generated token. Pass the stop IDs used for generation if they differ
+    from the model defaults. No candidate runs and no model outputs are retained.
     """
     _validate_tolerances(atol, rtol)
     if model.training:
@@ -342,11 +344,12 @@ def check_greedy_reference(model, case: GenerationCase, token_ids: Sequence[int]
     vocab = model.config.vocab_size
     if not tokens or len(tokens) > case.max_new_tokens or max((*case.prompt, *tokens)) >= vocab:
         raise InvalidCheckCase("supply a nonempty output within budget and vocabulary")
-    eos = getattr(model.generation_config, "eos_token_id", None)
-    if eos is None:
-        eos = model.config.eos_token_id
-    eos_ids = (eos,) if isinstance(eos, int) else eos or ()
-    stop = _eos_index(tokens, frozenset(eos_ids))
+    if eos_token_ids is None:
+        eos = getattr(model.generation_config, "eos_token_id", None)
+        if eos is None:
+            eos = model.config.eos_token_id
+        eos_token_ids = (eos,) if isinstance(eos, int) else eos or ()
+    stop = _eos_index(tokens, frozenset(_tokens(eos_token_ids)))
     if len(tokens) != (case.max_new_tokens if stop is None else stop + 1):
         raise InvalidCheckCase("output must stop at the first EOS or the token budget")
 

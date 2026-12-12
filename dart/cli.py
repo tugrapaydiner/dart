@@ -30,6 +30,8 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("--state", action="store_true", help="check interleaved request caches; requires --synthetic")
     check.add_argument("--no-entropy", action="store_true",
                        help="verify blocks and trees without entropy in synthetic state checks")
+    check.add_argument("--reference-scores", action="store_true",
+                       help="check full and cached HF scores before each decode; requires --model")
     check.add_argument("--execution", choices=("eager", "static", "cpu_graph"),
                        help="synthetic CPU backend; defaults to eager, or the saved backend with --replay")
     check.add_argument("--reduce", type=int, nargs="?", const=32, metavar="N",
@@ -77,7 +79,7 @@ def _parser() -> argparse.ArgumentParser:
         seed_options.add_argument("--seed", type=int, default=17, help="pilot seed; also controls benchmark ordering")
         if command is check:
             seed_options.add_argument("--replay", help="replay a saved local report; requires --synthetic --state")
-        command.add_argument("--out", help="new report path; synthetic checks write only when set, model runs default to runs/")
+        command.add_argument("--out", help="new report path; synthetic and reference score checks write only when set, other runs default to runs/")
     bench.add_argument("--per-workload", type=int, default=1, help="first sorted IDs per workload, 1-32 (default: 1)")
     bench.add_argument("--warmup", type=int, default=2, help="warm-up passes, 1-10 (default: 2)")
     bench.add_argument("--repeats", type=int, default=10, help="measured repeats, 2-100 (default: 10)")
@@ -186,7 +188,8 @@ def _run(args) -> int:
         }
         if args.command == "check":
             report = evaluate_corpus(engine, records, engine.default_decode_config, progress=progress,
-                                     reference_target=control.target if control is not None else None)
+                                     reference_target=control.target if control is not None else None,
+                                     reference_scores=args.reference_scores)
         else:
             from benchmarks.corpus_bench import benchmark_corpus, select_records
 
@@ -216,6 +219,9 @@ def _run(args) -> int:
             )
             report["selection"] = selection
     report.update(metadata)
+    if args.command == "check" and args.reference_scores and not args.out:
+        print(json.dumps(report["summary"], indent=2))
+        return 0
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as destination:
         json.dump(report, destination, indent=2)
@@ -268,6 +274,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--policy requires --model")
         if args.command == "check" and args.synthetic and args.lookup_costs is not None:
             raise ValueError("--lookup-costs requires --model")
+        if args.command == "check" and args.synthetic and args.reference_scores:
+            raise ValueError("--reference-scores requires --model")
         if args.command == "check" and args.execution is not None and not args.synthetic:
             raise ValueError("--execution requires --synthetic")
         if args.command == "check" and args.state and not args.synthetic:
