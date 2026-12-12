@@ -172,11 +172,13 @@ def test_invalid_settings_fail_before_generation(monkeypatch, options):
         corpus_bench.benchmark_corpus(engine, records(), **options)
 
 
-def test_unsupported_verifier_fails_before_generation(monkeypatch):
+@pytest.mark.parametrize("verifier,replay", [("reference", False), ("tree", True)])
+def test_unsupported_verifier_fails_before_generation(monkeypatch, verifier, replay):
     monkeypatch.setattr(corpus_bench, "evaluate_corpus", lambda *args: pytest.fail("invalid verifier reached generation"))
     with build_engine() as engine:
-        engine.verifier_name = "tree"
-        with pytest.raises(ValueError, match="block verifier"):
+        engine.verifier_name = verifier
+        engine.target.uses_replay_cache = replay
+        with pytest.raises(ValueError, match="verif"):
             corpus_bench.benchmark_corpus(engine, records())
 
 
