@@ -59,6 +59,25 @@ def test_case_statistics_need_a_complete_prompt_grid(drop):
     assert row["case_speedup_geomean"] is None and row["case_ci95_speedup"] is None
 
 
+@pytest.mark.parametrize("include_complete_grid", [False, True])
+def test_case_repeat_grid_rejects_unpaired_samples_with_balanced_totals(include_complete_grid):
+    samples = grid([2, 3])
+    prompts = {"dart": (0, 1), "hf_greedy": (1, 0)}
+    skewed = [row for row in samples if row["prompt_index"] == prompts[row["method"]][row["repeat"]]]
+    rows = skewed * 2  # Each method has two samples per repeat and per prompt.
+    if include_complete_grid:
+        rows += samples  # Every cell exists now, but some occur three times.
+    summary = timing.summarize_samples(rows, "hf_greedy")
+    for row in summary.values():
+        assert row["case_speedup_geomean"] is None and row["case_ci95_speedup"] is None
+
+
+def test_case_repeat_grid_allows_balanced_replicates():
+    samples = grid([1, 2, 4])
+    expected = timing.summarize_samples(samples, "hf_greedy")
+    assert timing.summarize_samples(samples + samples[::-1], "hf_greedy") == expected
+
+
 def test_single_case_reports_a_ratio_but_no_case_interval():
     row = timing.summarize_samples(grid([3]), "hf_greedy")["dart"]
     assert row["case_speedup_geomean"] == pytest.approx(3) and row["case_ci95_speedup"] is None

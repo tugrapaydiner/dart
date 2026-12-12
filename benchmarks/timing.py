@@ -44,7 +44,7 @@ def summarize_samples(samples: list[dict], reference: str, seed: int = 17) -> di
     rng = np.random.default_rng(seed)
     indices = rng.integers(0, len(repeats), size=(2_000, len(repeats)))
     bootstrap = {name: values[indices].mean(axis=1) for name, values in means.items()}
-    cases = _case_means(samples, methods)
+    cases = _case_means(samples, methods, len(repeats))
     case_bootstrap = None
     if cases is not None and cases[reference].size > 1:  # Drawn after repeats so their interval is unchanged.
         draws = rng.integers(0, cases[reference].size, size=(2_000, cases[reference].size))
@@ -67,18 +67,19 @@ def summarize_samples(samples: list[dict], reference: str, seed: int = 17) -> di
     return summary
 
 
-def _case_means(samples: list[dict], methods: list[str]) -> dict | None:
-    """Mean latency per method and prompt, or None without a complete prompt grid."""
+def _case_means(samples: list[dict], methods: list[str], repeats: int) -> dict | None:
+    """Require equal coverage of each prompt in every repeat."""
     if any("prompt_index" not in sample for sample in samples):
         return None
     prompts = sorted({sample["prompt_index"] for sample in samples})
-    counts = Counter((sample["method"], sample["prompt_index"]) for sample in samples)
-    if len(counts) != len(methods) * len(prompts) or len(set(counts.values())) != 1:
+    counts = Counter((sample["method"], sample["prompt_index"], sample["repeat"]) for sample in samples)
+    if len(counts) != len(methods) * len(prompts) * repeats or len(set(counts.values())) != 1:
         return None
+    per_prompt = len(samples) // (len(methods) * len(prompts))
     totals = Counter()
     for sample in samples:
         totals[sample["method"], sample["prompt_index"]] += sample["latency_ms"]
-    return {name: np.array([totals[name, prompt] for prompt in prompts]) / counts[name, prompts[0]]
+    return {name: np.array([totals[name, prompt] for prompt in prompts]) / per_prompt
             for name in methods}
 
 
