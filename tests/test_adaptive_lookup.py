@@ -460,6 +460,32 @@ def test_copy_feedback_stops_at_priced_depth(depth):
         assert drafter.propose(tokens, depth) == right[:depth]
 
 
+@pytest.mark.parametrize("depth, tree_rows, track", [
+    (8, None, False), (5, 10, False), (4, None, True), (8, 9, True),
+])
+def test_pair_feedback_requires_a_reachable_price(depth, tree_rows, track):
+    trees = {tree_rows: 0.01} if tree_rows else {}
+    drafter = AdaptiveLookupDrafter({1: 2, depth + 1: 1}, trees)
+    left, right = list(range(2, 10)), list(range(12, 20))
+    tokens = [31, 1, *left, 32, 1, *right, 33, 1, *left, 34, 1]
+    drafter.after_prefill()
+    tree = drafter.propose_tree(tokens, 8)
+    expected = DraftTree.from_branches([left[:4], right[:4]]) if tree_rows == 9 else DraftTree.chain(left[:depth])
+    assert tree == expected
+    history = drafter._request.history
+    assert history.context == (1, True)
+    assert ("pair" in history.copies) == track
+    assert any(name == "pair" for _, name, _, _ in history.pending) == track
+    assert any(name == "pair" for _, name, _ in history.survival) == track
+
+
+def test_unpriced_pair_keeps_the_first_usable_copy():
+    drafter = AdaptiveLookupDrafter({1: 2, 9: 1}, eos_token_ids={0})
+    path = list(range(2, 10))
+    tokens = [31, 1, *path, 32, 1, 0, 33, 1]
+    assert drafter.propose(tokens, 8) == path
+
+
 def test_copy_feedback_starts_one_record_for_the_first_branch():
     history = _History(frozenset())
     counts = set()

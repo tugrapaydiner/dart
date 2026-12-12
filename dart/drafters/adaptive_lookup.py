@@ -14,6 +14,7 @@ from threading import local
 from dart.verification.tree_verify import DraftTree
 
 _MAX_ROOTS = 15
+_PAIR_DEPTH = 4
 _ROOT_WIDTHS = {f"roots{n}": n for n in (2, 4, 8, _MAX_ROOTS)}
 _ROW_KEYS = {str(rows): rows for rows in range(17)}
 
@@ -120,8 +121,10 @@ def lookup_cost_tables(tables: Mapping | None) -> dict:
 
 
 class _History:
-    def __init__(self, eos: frozenset[int], copy_depth: int = 8, root_widths=_ROOT_WIDTHS) -> None:
+    def __init__(self, eos: frozenset[int], copy_depth: int = 8, root_widths=_ROOT_WIDTHS, *,
+                 track_pairs: bool = True) -> None:
         self.eos = eos
+        self.track_pairs = track_pairs
         self.copy_depth = copy_depth
         self.copy_window = max(8, copy_depth)  # Compare eight tokens to distinguish branches.
         self.root_widths = root_widths
@@ -221,17 +224,20 @@ class _History:
     def _copy_offers(self):
         length, branches = self._continuations()
         context = (min(length, 2), len(branches) == 2)
-        if not branches:
+        if not branches or not (self.copy_depth or self.track_pairs):
             return context, {}
         paths = []
         for branch in branches:
             stop = next((i for i, token in enumerate(branch) if token in self.eos), len(branch))
             if stop:
                 paths.append(branch[:stop])  # A matching EOS already ends the target step.
+                if not self.track_pairs:
+                    break
         offers = {"copy": (paths[0][:self.copy_depth],)} if paths and self.copy_depth else {}
-        pair = tuple(dict.fromkeys(path[:4] for path in paths))
-        if len(pair) == 2:
-            offers["pair"] = pair
+        if len(paths) == 2:
+            left, right = paths[0][:_PAIR_DEPTH], paths[1][:_PAIR_DEPTH]
+            if left != right:
+                offers["pair"] = (left, right)
         return context, offers
 
     def offer_shapes(self, max_tokens, copy_widths):
@@ -375,6 +381,8 @@ class AdaptiveLookupDrafter:
                 root_widths.add(len(parents))
         self._root_widths = {f"roots{width}": width for width in sorted(root_widths)}
         self._min_tree_rows = min(self._tree.keys() | self._layouts.keys(), default=17)
+        collapsed = any(width <= _PAIR_DEPTH for width in self._copy_widths)  # A pair can share a single path.
+        self._track_pairs = collapsed or self._min_tree_rows <= 1 + 2 * _PAIR_DEPTH
         if type(max_history) is not int or not 1 <= max_history <= 1024:
             raise ValueError("max_history must be an integer from 1 to 1024")
         self._max_history = max_history
@@ -436,7 +444,7 @@ class AdaptiveLookupDrafter:
             return ()  # A later round can index the confirmed prefix if its budget grows.
         history = getattr(self._request, "history", None)
         if history is None or history.eos != eos or committed[:len(history.tokens)] != history.tokens:
-            history = _History(eos, self._copy_depth, self._root_widths)
+            history = _History(eos, self._copy_depth, self._root_widths, track_pairs=self._track_pairs)
         for token in committed[len(history.tokens):]:
             history.append(token)
         if hasattr(self._request, "history"):
