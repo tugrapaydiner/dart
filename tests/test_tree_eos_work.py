@@ -52,6 +52,43 @@ def test_terminal_rows_are_not_executed(tokens, parents, eos, live, live_parents
         assert actual.entropy > 0
 
 
+@pytest.mark.parametrize("eos,live,parents,kept", [
+    ([], [50, 51, 42, 11, 12, 13], [-1, 0, -1, -1, 3, 4], [3, 4, 5]),
+    ([50, 13], [42, 11, 12], [-1, -1, 1], [1, 2]),
+    ([11], [50, 51, 42], [-1, 0, -1], []),
+])
+def test_compact_tree_uses_live_rows(eos, live, parents, kept):
+    pending = [7, 9, 10]
+    tree = DraftTree([50, 51, 42, 11, 12, 13], [-1, 0, -1, -1, 3, 4])
+    target, reference = TreeTarget(eos, True), TreeTarget(eos, False)
+    state, other = SimpleNamespace(seq_len=3), SimpleNamespace(seq_len=3)
+    calls = []
+
+    def predict(state, block, tokens, parent):
+        calls.append((block, tokens, parent))
+        state.seq_len += len(block) + len(tokens)
+        return [token + 1 for token in block + tokens]
+
+    target.forward_tree_predictions = predict
+    expected = verify_tree_greedy(reference, other, pending, tree, compute_entropy=False)
+    result = verify_tree_greedy(target, state, pending, tree, compute_entropy=False)
+    assert calls == [(pending, live, parents)] and not target.trees and not target.calls
+    assert result == expected and result.pending_divergence == 1
+    assert result.hidden_index == expected.hidden_index and result.entropy == 0
+    assert target.gathers == [kept] and state.seq_len == other.seq_len
+
+
+@pytest.mark.parametrize("capture,entropy", [(False, False), (True, True), (True, False)])
+def test_compact_tree_falls_back_to_logits(capture, entropy):
+    target = TreeTarget([], capture)
+    if not capture or entropy:
+        target.forward_tree_predictions = lambda *args: pytest.fail("unexpected compact forward")
+    tree = DraftTree([50, 11], [-1, -1])
+    result = verify_tree_greedy(target, SimpleNamespace(seq_len=3), 10, tree, compute_entropy=entropy)
+    assert target.trees == [(tree.tokens, tree.parent)] and result.committed == [11, 12]
+    assert (result.entropy > 0) == entropy
+
+
 @pytest.fixture
 def models():
     threads = torch.get_num_threads()
@@ -60,6 +97,26 @@ def models():
         yield _synthetic_models(17)
     finally:
         torch.set_num_threads(threads)
+
+
+@pytest.mark.parametrize("bad", [None, [11], [11, 12, 67], [11, -1, 12], [True, 11, 12]])
+def test_compact_tree_rolls_back_invalid_predictions(models, bad):
+    target, _ = models
+    target.capture_predictions = True
+    target.eos_token_ids = frozenset()
+    tree = DraftTree([50, 11], [-1, -1])
+    state, _ = target.prefill([5, 7])
+
+    def predict(*args):
+        target.forward_tree(*args)
+        if bad is None:
+            raise ValueError("prediction failed")
+        return bad
+
+    target.forward_tree_predictions = predict
+    with pytest.raises(ValueError, match="prediction"):
+        verify_tree_greedy(target, state, 10, tree, compute_entropy=False)
+    assert state.seq_len == 2 and not state._failed
 
 
 @pytest.mark.parametrize('mismatch', [None, 0, 1, 3])

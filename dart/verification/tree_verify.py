@@ -119,6 +119,8 @@ def verify_tree_greedy(
     on entry the cache covers everything before the pending block; on exit
     it covers all committed tokens except the new pending one.
     Set compute_entropy=False when no consumer needs that signal.
+    With capture_predictions enabled, forward_tree_predictions can then
+    return one argmax ID per pending and packed row in forward_tree order.
     """
     if not isinstance(draft_tree, DraftTree):
         draft_tree = DraftTree.chain(list(draft_tree))
@@ -154,8 +156,18 @@ def _verify_branches(target, state, pending_block, draft_tree, n, edges, base_le
     tokens, parents, slots = (draft_tree.tokens, draft_tree.parent, None) if live is None else live
     causal = live is not None and _fits_causal_block(target, p_len, parents)
     path_only = False
-    if causal and not compute_entropy and getattr(target, "capture_predictions", False):
+    compact = not compute_entropy and getattr(target, "capture_predictions", False)
+    predict_tree = getattr(target, "forward_tree_predictions", None) if compact and not causal else None
+    if causal and compact:
         preds = target.forward_predictions(state, pending_block + tokens)
+    elif callable(predict_tree):
+        preds = predict_tree(state, pending_block, tokens, parents)
+        if not isinstance(preds, (list, tuple)) or len(preds) != p_len + len(tokens):
+            raise ValueError("expected one prediction per packed row")
+        config = getattr(getattr(target, "model", None), "config", None)
+        vocab = getattr(config, "vocab_size", None)
+        if any(type(t) is not int or t < 0 or (type(vocab) is int and t >= vocab) for t in preds):
+            raise ValueError("invalid tree prediction ID")
     else:
         logits = (target.forward_block(state, pending_block + tokens) if causal
                   else target.forward_tree(state, pending_block, tokens, parents))
