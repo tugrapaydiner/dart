@@ -291,7 +291,8 @@ def main() -> None:
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--repeats", type=int, default=10)
     ap.add_argument("--profile", action="store_true", help="run separate synchronized phase diagnostics")
-    ap.add_argument("--headroom", action="store_true", help="run an offline perfect-draft diagnostic")
+    ap.add_argument("--headroom", nargs="?", const="unrestricted", choices=("unrestricted", "both"),
+                    help="time offline perfect drafts, use 'both' to also restrict drafts to previously seen tokens")
     ap.add_argument("--prompts", type=int, default=8)
     ap.add_argument("--prompts-file",
                     help="JSONL of {'prompt': ...} text prompts (hf targets only)")
@@ -319,8 +320,8 @@ def main() -> None:
         name, separator, path = item.partition("=")
         if not separator or not path or not re.fullmatch(r"[a-z][a-z0-9_]*", name) or name in compact_checkpoints:
             ap.error("compact checkpoints need unique NAME=PATH pairs with lowercase names")
-        if args.headroom and name == "perfect_draft":
-            ap.error("perfect_draft is reserved for --headroom")
+        if (args.headroom and name == "perfect_draft") or (args.headroom == "both" and name == "perfect_copy"):
+            ap.error(f"{name} is reserved for --headroom")
         compact_checkpoints[name] = path
     if compact_checkpoints and args.draft_len < 1:
         ap.error("compact drafting requires --draft-len >= 1")
@@ -413,6 +414,7 @@ def main() -> None:
                 headroom = measure_headroom(
                     methods, prompts, target, cfg,
                     warmup=args.warmup, repeats=args.repeats, seed=args.seed,
+                    include_copy_only=args.headroom == "both",
                 )
             paired = headroom["timing"]
             timings = {
@@ -496,8 +498,12 @@ def main() -> None:
     (out_dir / f"{base}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     if headroom is not None:
         budget = headroom["budget"]
-        print(f"Offline perfect draft: {budget['perfect_speedup']:.3f}x vs {budget['fastest_baseline']}; "
-              f"additional draft budget={budget['extra_draft_ms_per_request']:.2f} ms/request")
+        rows = [("draft", budget)]
+        if "copy_only" in budget:
+            rows.append(("copy", budget["copy_only"]))
+        for label, row in rows:
+            print(f"Offline perfect {label}: {row['perfect_speedup']:.3f}x vs {row['fastest_baseline']}; "
+                  f"additional draft budget={row['extra_draft_ms_per_request']:.2f} ms/request")
     print(f"\nwrote {out_json}")
     print("all measured outputs match HF greedy")
 

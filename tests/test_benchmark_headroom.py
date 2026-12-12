@@ -92,13 +92,14 @@ def test_headroom_replays_full_matches_including_eos(device, early_eos, monkeypa
         assert report["budget"]["mean_proposal_rounds"] > 0
 
 
-def test_headroom_preflight_reuses_each_reference_and_perfect_run(monkeypatch):
+@pytest.mark.parametrize("both", [False, True], ids=["default", "copy_headroom"])
+def test_headroom_preflight_reuses_each_reference_and_perfect_run(monkeypatch, both):
     target = build_tiny_target()
     target.eos_token_ids = frozenset()
     prompts = [[7, 8, 9], [7, 8, 9]]
     config = DecodeConfig(max_new_tokens=8, draft_len=4)
     continuation = target.greedy_generate(prompts[0], 8)
-    calls = {"reference": 0, "perfect": 0}
+    calls = {"reference": 0, "perfect_draft": 0, "perfect_copy": 0}
     generate = DartEngine.generate
 
     def reference(prompt):
@@ -106,18 +107,20 @@ def test_headroom_preflight_reuses_each_reference_and_perfect_run(monkeypatch):
         return continuation
 
     def observe(engine, *args, **kwargs):
-        calls["perfect"] += 1
+        calls[engine.drafter.name] += 1
         return generate(engine, *args, **kwargs)
 
     monkeypatch.setattr(DartEngine, "generate", observe)
     methods = dict.fromkeys(headroom.BASELINES, lambda _: continuation)
     methods["hf_greedy"] = reference
-    report = measure_headroom(methods, prompts, target, config, warmup=1, repeats=2)
-    assert calls == {"reference": 10, "perfect": 8}
-    assert len(report["timing"]["samples"]) == 16
+    report = measure_headroom(methods, prompts, target, config, warmup=1, repeats=2, include_copy_only=both)
+    assert calls == {"reference": 10, "perfect_draft": 8, "perfect_copy": 8 if both else 0}
+    assert len(report["timing"]["samples"]) == (20 if both else 16)
     assert [row["mean_proposal_rounds"] for row in report["per_prompt"]] == [2, 2]
     expected = headroom._round_bounds(prompts[0], continuation, config.draft_len)
     assert [row["round_lower_bounds"] for row in report["per_prompt"]] == [expected, expected]
+    if both:
+        assert report["budget"]["copy_only"]["mean_verification_rounds"] == expected["copy_only"]
 
 
 @pytest.mark.parametrize("fault", ["rejected", "missing"])
@@ -148,7 +151,86 @@ def test_headroom_preflight_checks_later_proposals(monkeypatch, fault, call):
     assert calls == call
 
 
-def test_paired_control_command_times_each_lane_once(monkeypatch, tmp_path):
+def test_copy_headroom_stops_before_each_new_token():
+    drafter = headroom.CopyOnlyDrafter([3, 4], [5, 4, 5, 6, 7, 6, 3])
+    assert drafter.propose([3, 4, 5], 8) == [4, 5]
+    assert drafter.propose([3, 4, 5, 4, 5], 8) == []
+    assert drafter.propose([3, 4, 5, 4, 5, 6], 8) == []
+    assert drafter.propose([3, 4, 5, 4, 5, 6, 7], 1) == [6]
+    assert drafter.propose(drafter.sequence, 8) == []
+    assert drafter.propose([3, 4, 5], 8) == [4, 5]
+    with pytest.raises(ValueError, match="committed prefix"):
+        drafter.propose(drafter.sequence + [5], 1)
+
+
+def test_copy_headroom_budgets_exclude_both_perfect_methods():
+    times = {"hf_greedy": 9, "target_greedy": 8, "target_only": 7, "ngram": 6,
+             "perfect_draft": 2, "perfect_copy": 3}
+    samples = [{"method": name, "repeat": i, "latency_ms": ms}
+               for i in range(2) for name, ms in times.items()]
+    budget = draft_budget(samples, [2], copy_rounds=[0])
+    assert budget["fastest_baseline"] == budget["copy_only"]["fastest_baseline"] == "ngram"
+    assert budget["ci95_perfect_speedup"] == [3, 3]
+    assert budget["copy_only"]["ci95_perfect_speedup"] == [2, 2]
+    assert budget["copy_only"]["extra_draft_ms_per_round"] is None
+    with pytest.raises(ValueError, match="paired"):
+        draft_budget([row for row in samples if row["method"] != "perfect_copy"], [2], copy_rounds=[0])
+
+
+@pytest.mark.parametrize("early_eos", [False, True])
+def test_copy_headroom_counts_verification_without_proposals(monkeypatch, early_eos):
+    target = build_tiny_target()
+    monkeypatch.setattr(target, "max_block_tokens", 1, raising=False)
+    prompt = [7, 8, 9]
+    target.eos_token_ids = frozenset()
+    continuation = target.greedy_generate(prompt, 8)
+    if early_eos:
+        target.eos_token_ids = frozenset(continuation[:1])
+        continuation = continuation[:1]
+    config = DecodeConfig(max_new_tokens=8, draft_len=4, allowed_lanes=[])
+    methods = dict.fromkeys(headroom.BASELINES, lambda _: continuation)
+    report = measure_headroom(methods, [prompt], target, config, warmup=1, repeats=2, include_copy_only=True)
+    assert config.allowed_lanes == []
+    for row in (report["budget"], report["budget"]["copy_only"]):
+        assert row["mean_proposal_rounds"] == 0
+        assert row["mean_verification_rounds"] == len(continuation) - 1
+
+
+@pytest.mark.parametrize("call", [1, 3])
+def test_copy_headroom_rejects_wrong_width(monkeypatch, call):
+    target = build_tiny_target()
+    target.eos_token_ids = frozenset()
+    prompt = [7, 8, 9]
+    continuation = target.greedy_generate(prompt, 8)
+    methods = dict.fromkeys(headroom.BASELINES, lambda _: continuation)
+    generate = DartEngine.generate
+    calls = 0
+
+    def change_round(engine, *args, **kwargs):
+        nonlocal calls
+        output = generate(engine, *args, **kwargs)
+        if engine.drafter.name == "perfect_copy":
+            calls += 1
+            if calls >= call:
+                output.rounds[0].n_draft_proposed += 1
+                output.rounds[0].n_draft_accepted += 1
+        return output
+
+    monkeypatch.setattr(DartEngine, "generate", change_round)
+    with pytest.raises(ValueError, match="perfect_copy.*width"):
+        measure_headroom(methods, [prompt], target, DecodeConfig(max_new_tokens=8),
+                         warmup=1, repeats=2, include_copy_only=True)
+    assert calls == call
+
+
+def test_copy_headroom_rejects_reserved_name_before_generation():
+    methods = dict.fromkeys([*headroom.BASELINES, "perfect_copy"], lambda _: pytest.fail("unexpected call"))
+    with pytest.raises(ValueError, match="perfect_copy"):
+        measure_headroom(methods, [[1]], None, DecodeConfig(), include_copy_only=True)
+
+
+@pytest.mark.parametrize("both", [False, True], ids=["default", "copy_headroom"])
+def test_paired_control_command_times_each_lane_once(monkeypatch, tmp_path, both):
     batches = []
     measure = run_bench.measure_methods
 
@@ -160,19 +242,25 @@ def test_paired_control_command_times_each_lane_once(monkeypatch, tmp_path):
     monkeypatch.setattr(headroom, "measure_methods", counted)
     monkeypatch.setattr(sys, "argv", [
         "run_bench", "--prompts", "1", "--max-new", "8", "--warmup", "1",
-        "--repeats", "2", "--headroom", "--out", str(tmp_path), "--tag", "room",
+        "--repeats", "2", "--headroom", *(["both"] if both else []), "--out", str(tmp_path), "--tag", "room",
     ])
     run_bench.main()
     report = json.loads((tmp_path / "room.json").read_text())
     controls = {"hf_greedy", "target_greedy", "target_only", "ngram"}
     combined = report["headroom"]["timing"]
-    assert batches == [controls | {"perfect_draft"}]
+    diagnostics = {"perfect_draft", "perfect_copy"} if both else {"perfect_draft"}
+    assert batches == [controls | diagnostics]
     assert set(report["timing"]["summary"]) == controls
     assert report["timing"]["samples"] == [row for row in combined["samples"] if row["method"] in controls]
-    assert len(combined["samples"]) == 2 * (len(controls) + 1)
+    assert len(combined["samples"]) == 2 * (len(controls) + len(diagnostics))
     fastest = min(controls, key=lambda name: combined["summary"][name]["mean_ms"])
     assert report["headroom"]["budget"]["fastest_baseline"] == fastest
     assert report["headroom"]["per_prompt"][0]["fastest_baseline"] == fastest
+    for row in (report["headroom"]["budget"], report["headroom"]["per_prompt"][0]):
+        assert ("copy_only" in row) == both
+        if both:
+            assert row["copy_only"]["fastest_baseline"] == fastest
+    assert "perfect_copy" not in report["lanes"]
     bounds = report["headroom"]["per_prompt"][0]["round_lower_bounds"]
     assert 0 <= bounds["unrestricted"] <= bounds["copy_only"] <= 7
     assert "perfect_draft" not in report["timing"]["summary"]
