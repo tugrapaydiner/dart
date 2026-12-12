@@ -77,7 +77,7 @@ def test_comparison_matches_separate_checks_with_fewer_native_calls(models, monk
     assert list(together) == list(candidates)
     assert len(generation) == 1 and old_generation == generation * 2
     assert forwards * 2 == old_forwards
-    assert len(forwards) == 2 + (len(case.drafts) + 1 if inspect else 0)
+    assert len(forwards) == len(set(forwards)) == 2 + (len(case.drafts) if inspect else 0)
     assert reference.generation_config is config
     json.dumps({name: asdict(result) for name, result in together.items()})
 
@@ -272,7 +272,7 @@ def test_shared_tree_row_references_are_lazy_per_call(models, monkeypatch, first
     result = compare_verifier_states(candidates, reference, case, inspect_tree=True)
     assert result["first"].passed == (not first_fails)
     assert result["next"] == result["again"] and result["next"].passed
-    assert len(native_inputs) == 3 + len(case.drafts)
+    assert len(native_inputs) == len(set(native_inputs)) == 2 + len(case.drafts)
     inputs = list(native_inputs)
     native_inputs.clear()
     assert compare_verifier_states(candidates, reference, case, inspect_tree=True) == result
@@ -304,18 +304,53 @@ def test_shared_tree_row_checks_both_copies_of_a_branch(models, monkeypatch):
     assert result["good"].passed
     assert [(e.kind, e.index) for e in result["first"].failures] == [("tree_logits", len(case.drafts))]
     assert all(report.tree_rows_checked == len(case.drafts) + 1 for report in result.values())
-    assert len(native_inputs[2:]) == len(set(native_inputs[2:])) == len(case.drafts)
+    assert len(native_inputs) == len(set(native_inputs)) == 1 + len(case.drafts)
 
 
-def test_shared_tree_row_reference_owns_compact_values(models, monkeypatch):
+@pytest.mark.parametrize("record_hidden", [False, True])
+@pytest.mark.parametrize("damaged_row", [0, 1])
+def test_inspected_round_reuses_matching_rows_through_eos(models, monkeypatch, record_hidden, damaged_row):
+    target, reference = models
+    case = make_case(reference)
+    eos = case.drafts[0]
+    case = replace(case, drafts=(eos, eos), parents=(-1, -1))
+    target.record_hidden = record_hidden
+    target.eos_token_ids = frozenset([eos])
+    reference.generation_config.eos_token_id = eos
+    forward, tree = state_checks._reference_forward, target.forward_tree
+    calls = []
+
+    def record(model, tokens, **kwargs):
+        calls.append((tuple(tokens), kwargs.get("output_hidden_states", False)))
+        return forward(model, tokens, **kwargs)
+
+    def damage(*args):
+        logits = tree(*args).clone()
+        logits[damaged_row, logits[damaged_row].argmin()] -= 1
+        return logits
+
+    monkeypatch.setattr(state_checks, "_reference_forward", record)
+    monkeypatch.setattr(target, "forward_tree", damage)
+    report = check_verifier_state(target, reference, case, inspect_tree=True)
+    assert report.actual == (eos,) and report.tree_rows_checked == 3
+    assert [(f.kind, f.index) for f in report.failures] == [("tree_logits", damaged_row)]
+    prefix = (*case.prefix, case.pending)
+    expected = [(prefix, record_hidden), ((*prefix, eos), False)]
+    if record_hidden:
+        expected.append((prefix, False))  # The tree reference runs without hidden states.
+    assert calls == expected
+
+
+@pytest.mark.parametrize("inspect_tree", [False, True])
+def test_shared_tree_row_reference_owns_compact_values(models, monkeypatch, inspect_tree):
     first, reference = models
     later = copy.deepcopy(first)
     case = make_case(reference, "branch")
-    expected = check_verifier_state(first, reference, case, inspect_tree=True)
+    expected = check_verifier_state(first, reference, case, inspect_tree=inspect_tree)
     assert expected.passed
     forward, inspect, compare = state_checks._reference_forward, state_checks._inspect_tree_rows, state_checks._finite_matches
     scratch = {}
-    calls, stored = [], []
+    stored = []
     checking_later = False
 
     def reuse_output(key, tensor):
@@ -327,12 +362,10 @@ def test_shared_tree_row_reference_owns_compact_values(models, monkeypatch):
 
     def reuse(model, tokens, **kwargs):
         outcome = forward(model, tokens, **kwargs)
-        calls.append(tuple(tokens))
-        if len(calls) > 2:
-            outcome.logits = reuse_output("scores", outcome.logits)
-            for j, layer in enumerate(outcome.past_key_values.layers):
-                layer.keys = reuse_output((j, "k"), layer.keys)
-                layer.values = reuse_output((j, "v"), layer.values)
+        outcome.logits = reuse_output("scores", outcome.logits)
+        for j, layer in enumerate(outcome.past_key_values.layers):
+            layer.keys = reuse_output((j, "k"), layer.keys)
+            layer.values = reuse_output((j, "v"), layer.values)
         return outcome
 
     def inspect_candidate(target, *args, **kwargs):
@@ -351,6 +384,7 @@ def test_shared_tree_row_reference_owns_compact_values(models, monkeypatch):
     monkeypatch.setattr(state_checks, "_reference_forward", reuse)
     monkeypatch.setattr(state_checks, "_inspect_tree_rows", inspect_candidate)
     monkeypatch.setattr(state_checks, "_finite_matches", check_storage)
-    result = compare_verifier_states({"a": first, "b": later}, reference, case, inspect_tree=True)
+    result = compare_verifier_states({"a": first, "b": later}, reference, case, inspect_tree=inspect_tree)
     assert result == {"a": expected, "b": expected}
-    assert stored and all(size == used for size, used in stored)
+    assert bool(stored) == inspect_tree
+    assert all(size == used for size, used in stored)

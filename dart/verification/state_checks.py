@@ -187,21 +187,38 @@ def _score_failure(actual, expected, kind, *, atol, rtol, row=None):
     return CheckFailure(kind, index if row is None else row, f"vocabulary index {token} has {got}, expected {wanted}")
 
 
-def _tree_reference_row(model, prefix, path, shared):
-    if shared is not None and path in shared:
-        return shared[path]
-    reference = _reference_forward(model, (*prefix, *path))
-    scores = reference.logits[0, -1].float()
-    pairs = _cache_pairs(reference.past_key_values)
-    if shared is not None:
-        keep = slice(None) if len(path) == 1 else slice(-1, None)  # Only the root checks the prefix.
-        scores = scores.clone()
-        pairs = [(k[..., keep, :].clone(), v[..., keep, :].clone()) for k, v in pairs]
-        shared[path] = scores, pairs
-    return scores, pairs
+def _copy_rows(cache, start=0):
+    return [(k[..., start:, :].clone(), v[..., start:, :].clone()) for k, v in _cache_pairs(cache)]
 
 
-def _inspect_tree_rows(target, reference_model, case, *, atol, rtol, shared=None):
+def _last_scores(output):
+    return output.logits[0, -1].to(dtype=torch.float32, copy=True)
+
+
+def _round_references(model, case, expected, accepted, record_hidden, inspect_tree):
+    path = (case.pending, *expected[:-1])
+    tokens = (*case.prefix, *path)
+    rows = {} if inspect_tree else None
+    if inspect_tree and not record_hidden:  # The tree reference runs without hidden states.
+        output = _reference_forward(model, tokens)
+        cache, hidden = _copy_rows(output.past_key_values), None
+        rows[path] = _last_scores(output), cache if len(path) == 1 else _copy_rows(cache, -1)
+        del output
+    else:
+        cache, hidden = _round_cache(model, tokens, record_hidden)
+        cache = _copy_rows(cache)  # The follow-up may reuse the same buffers.
+
+    followup = _reference_forward(model, (*tokens, expected[-1]))
+    scores = _last_scores(followup)
+    next_cache = followup.past_key_values
+    if inspect_tree:
+        next_cache = _copy_rows(next_cache)
+        if accepted == len(expected):  # An accepted EOS is also a packed row.
+            rows[(*path, expected[-1])] = scores, _copy_rows(next_cache, -1)
+    return cache, hidden, (scores, next_cache), rows
+
+
+def _inspect_tree_rows(target, reference_model, case, *, atol, rtol, shared):
     paths = [(case.pending,)]
     for token, parent in zip(case.drafts, case.parents):
         paths.append((*paths[parent + 1], token))
@@ -222,7 +239,12 @@ def _inspect_tree_rows(target, reference_model, case, *, atol, rtol, shared=None
         return [CheckFailure("exception", detail=f"{type(error).__name__}: {error}")], 0
 
     for row, path in enumerate(paths):
-        wanted, expected_pairs = _tree_reference_row(reference_model, case.prefix, path, shared)
+        if path not in shared:
+            reference = _reference_forward(reference_model, (*case.prefix, *path))
+            start = 0 if row == 0 else -1  # Only the root checks the prefix.
+            shared[path] = _last_scores(reference), _copy_rows(reference.past_key_values, start)
+            del reference
+        wanted, expected_pairs = shared[path]
         try:
             actual = logits[row].to(wanted.device)
             if actual.argmax().item() != wanted.argmax().item():
@@ -336,17 +358,17 @@ def check_verifier_state(
     Targets that record hidden states also check the row selected for drafter feedback.
     Reference errors propagate; candidate exceptions are reported as failures.
     inspect_tree checks every packed row in a separate pass, including rejected
-    branches, with at most 32 draft nodes. Each reference branch is run separately.
+    branches, with at most 32 draft nodes. Matching full-prefix references are reused within this call.
     Set compute_entropy=False to exercise entropy-free verification, including
     compact predictions when the target and proposal support them.
     """
     _validate_state_check(case, verifier, atol, rtol, inspect_tree, compute_entropy)
     expected, accepted = _round_expectation(target, reference_model, case, verifier)
-    cached_tokens = (*case.prefix, case.pending, *expected[:-1])
-    reference_cache, hidden = _round_cache(reference_model, cached_tokens, getattr(target, "record_hidden", False))
-    reference_next = _reference_forward(reference_model, (*cached_tokens, expected[-1]))
+    reference_cache, hidden, reference_next, tree_rows = _round_references(
+        reference_model, case, expected, accepted, getattr(target, "record_hidden", False), inspect_tree,
+    )
     return _check_round_state(target, reference_model, case, verifier, expected, accepted,
-                              reference_cache, hidden, reference_next, atol, rtol, inspect_tree,
+                              reference_cache, hidden, reference_next, atol, rtol, tree_rows,
                               compute_entropy=compute_entropy)
 
 
@@ -382,27 +404,26 @@ def compare_verifier_states(
         _round_parameters(target, reference_model, case, verifier)
     first = next(iter(candidates.values()))
     expected, accepted = _round_expectation(first, reference_model, case, verifier)
-    cached_tokens = (*case.prefix, case.pending, *expected[:-1])
     recording = {name for name, target in candidates.items() if getattr(target, "record_hidden", False)}
-    reference_cache, hidden = _round_cache(reference_model, cached_tokens, bool(recording))
-    reference_next = _reference_forward(reference_model, (*cached_tokens, expected[-1]))
+    reference_cache, hidden, reference_next, tree_rows = _round_references(
+        reference_model, case, expected, accepted, bool(recording), inspect_tree,
+    )
     results = {}
-    tree_rows = {} if inspect_tree and len(candidates) > 1 else None
     for name, target in candidates.items():
         _round_parameters(target, reference_model, case, verifier)  # Recheck before each candidate runs.
         results[name] = _check_round_state(target, reference_model, case, verifier, expected, accepted,
                                            reference_cache, hidden if name in recording else None,
-                                           reference_next, atol, rtol, inspect_tree, tree_rows,
+                                           reference_next, atol, rtol, tree_rows,
                                            compute_entropy=compute_entropy)
     return results
 
 
 def _check_round_state(target, reference_model, case, verifier, expected, accepted,
-                       reference_cache, hidden, reference_next, atol, rtol, inspect_tree, tree_rows=None, *,
+                       reference_cache, hidden, reference_next, atol, rtol, tree_rows, *,
                        compute_entropy):
     cached_tokens = (*case.prefix, case.pending, *expected[:-1])
     failures, checked = [], 0
-    if inspect_tree:
+    if tree_rows is not None:
         failures, checked = _inspect_tree_rows(target, reference_model, case, atol=atol, rtol=rtol, shared=tree_rows)
     actual, length = None, None
     try:
@@ -418,13 +439,13 @@ def _check_round_state(target, reference_model, case, verifier, expected, accept
         failures.extend(_cache_failures(state, reference_cache, len(cached_tokens), atol=atol, rtol=rtol))
         if actual:
             logits = target.forward_block(state, [actual[-1]])[-1]
-            wanted = reference_next.logits[0, -1].float()
+            wanted, next_cache = reference_next
             if logits.argmax().item() != wanted.argmax().item():
                 failures.append(CheckFailure("followup_token", detail="next token differs after cache reuse"))
             if (logits.shape != wanted.shape
                     or not _finite_matches(logits.to(wanted.device), wanted, atol=atol, rtol=rtol).all()):
                 failures.append(CheckFailure("followup_logits", detail="next-step logits differ beyond tolerance"))
-            failures.extend(_cache_failures(state, reference_next.past_key_values, len(cached_tokens) + 1,
+            failures.extend(_cache_failures(state, next_cache, len(cached_tokens) + 1,
                                             atol=atol, rtol=rtol))
     except Exception as error:
         failures.append(CheckFailure("exception", detail=f"{type(error).__name__}: {error}"))
