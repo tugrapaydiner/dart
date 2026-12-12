@@ -39,7 +39,9 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--model", required=True, help="existing local Supra-50M model directory")
         command.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
         command.add_argument("--native-rms-norm", action="store_true", help="use PyTorch RMSNorm for float32 Llama layers")
-    calibrate.add_argument("--prompt-file", required=True, help="local UTF-8 prompt with room for the longest measured block")
+    calibrate.add_argument("--execution", choices=("eager", "cpu_graph"), default="eager",
+                           help="measure the verifier backend used for decoding (default: eager)")
+    calibrate.add_argument("--prompt-file", required=True, help="local UTF-8 prompt with room for the measured shapes")
     calibrate.add_argument("--out", required=True, help="new JSON file for measured verifier costs")
     calibrate.add_argument("--block-outcomes", action="store_true",
                            help="measure block timings by accepted draft length, optionally alongside trees")

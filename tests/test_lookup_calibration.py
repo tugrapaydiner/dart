@@ -1,10 +1,12 @@
 import json
 from collections import Counter
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
 
 from dart import cli
+from dart.models.cpu_graph import CpuGraphTarget
 from dart.models.target import TargetModel
 from dart.presets import supra_config
 from dart.runtime import factory
@@ -785,3 +787,68 @@ def test_selected_block_lengths_command_requires_outcomes(inputs, capsys):
         cli.main([*args, "--block-draft-lengths", "2", "4"])
     assert error.value.code == 2 and not loaded and not output.exists()
     assert "requires --block-outcomes" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("options,expected", [
+    ([], Counter([*range(1, 10), *range(3, 17)])),
+    (["--tree-parents", "-1", "0", "0", "--tree-outcomes", "--block-outcomes",
+      "--block-draft-lengths", "2"], Counter({1: 1, 3: 3, 4: 4})),
+])
+def test_cpu_graph_calibration_replays_every_shape(inputs, monkeypatch, capsys, options, expected):
+    args, output, loaded = inputs
+    targets, widths = [], []
+    prepare = CpuGraphTarget._prepare
+
+    def observe(target):
+        graph = prepare(target)
+        targets.append(target)
+
+        def run(x, *args):
+            widths.append(x.size(1))
+            return graph(x, *args)
+
+        return run
+
+    monkeypatch.setattr(CpuGraphTarget, "_prepare", observe)
+    assert cli.main([*args, "--execution", "cpu_graph", "--repeats", "1", *options]) == 0
+    assert "Prepared cpu_graph in " in capsys.readouterr().out
+    assert len(loaded) == len(targets) == 1 and targets[0]._graph is None
+    count = expected.total()
+    assert Counter(widths[-2 * count:-count]) == Counter(widths[-count:]) == expected
+    preset = supra_config(args[2], policy="adaptive_lookup", lookup_costs=json.loads(output.read_text()))
+    assert loaded[0] == {**preset["target"], "execution": "cpu_graph"}
+
+
+def test_cpu_graph_calibration_requires_room_for_packed_rows():
+    from benchmarks.lookup_calibration import measure_tree_costs
+
+    base = build_tiny_target()
+    base.model.config.max_position_embeddings = 7
+    parents = [-1, -1, 1, 0]
+    with closing(CpuGraphTarget(base)) as target:
+        with pytest.raises(ValueError, match="5 free context positions"):
+            measure_tree_costs(target, [3, 4, 5], parents, repeats=1)
+        assert measure_tree_costs(target, [3, 4], parents, repeats=1)["tree_costs"][5] > 0
+
+
+def test_cpu_graph_calibration_rejects_cuda_before_loading(inputs, capsys):
+    args, output, loaded = inputs
+    with pytest.raises(SystemExit) as error:
+        cli.main([*args, "--execution", "cpu_graph", "--device", "cuda"])
+    assert error.value.code == 2 and not loaded and not output.exists()
+    assert "device=cpu" in capsys.readouterr().err
+
+
+def test_cpu_graph_calibration_closes_on_failure(inputs, monkeypatch, capsys):
+    args, output, _ = inputs
+    seen = []
+
+    def fail(target, *args, **kwargs):
+        seen.append(target)
+        raise ValueError("bad shape")
+
+    monkeypatch.setattr("benchmarks.lookup_calibration.verify_tree_greedy", fail)
+    with pytest.raises(SystemExit) as error:
+        cli.main([*args, "--execution", "cpu_graph"])
+    assert error.value.code == 2 and "bad shape" in capsys.readouterr().err
+    assert len(seen) == 1 and seen[0]._graph is None and not output.exists()

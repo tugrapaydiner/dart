@@ -40,11 +40,13 @@ def _calibration_shapes(draft, block_rows, reference, block_accepts, outcome):
     return arms
 
 
-def _prepare_prefix(target, prompt_ids, matches, *, minimum_tokens, max_block_rows):
+def _prepare_prefix(target, prompt_ids, matches, *, minimum_tokens, max_block_rows, packed_rows=0):
     config = target.model.config
     if getattr(target, "uses_replay_cache", False) or config._attn_implementation != "eager":
         raise ValueError("lookup calibration requires eager attention")
     limit = min(1024, config.max_position_embeddings)
+    if getattr(target, "execution_backend", None) == "cpu_graph":
+        max_block_rows = max(max_block_rows, packed_rows)  # Avoid timing an eager fallback for wide trees.
     if not isinstance(prompt_ids, Sequence) or not 1 <= len(prompt_ids) <= limit - max_block_rows:
         unit = "position" if max_block_rows == 1 else "positions"
         raise ValueError(f"provide a nonempty prompt with {max_block_rows} free context {unit}")
@@ -116,7 +118,7 @@ def measure_lookup_costs(target: TargetModel, prompt_ids: Sequence[int], *, repe
     if block_accepts is None:
         block_accepts = accepting
     state, pending, reference, eligible = _prepare_prefix(target, prompt_ids, max(block_accepts, accepting),
-                                                           minimum_tokens=15, max_block_rows=9)
+                                                           minimum_tokens=15, max_block_rows=9, packed_rows=16)
     candidates = [token for token in eligible if token != reference[0]]
     if outcome == "reject" and len(candidates) < 15:
         raise ValueError("lookup calibration needs 15 draft tokens distinct from the correction")
@@ -202,6 +204,7 @@ def measure_tree_layouts(target: TargetModel, prompt_ids: Sequence[int], layouts
     width = max(max(Counter(parents).values()) for parents in trees)
     state, pending, reference, eligible = _prepare_prefix(
         target, prompt_ids, max(matches, longest), minimum_tokens=width, max_block_rows=max(max_depth, longest) + 1,
+        packed_rows=max(map(len, trees)) + 1,
     )
     rng = Random(seed)
     pool = rng.sample(eligible, min(len(eligible), width + 1))
@@ -323,7 +326,12 @@ def run(args) -> int:
     text = Path(args.prompt_file).read_bytes().decode("utf-8-sig")
     config = supra_config(args.model, args.device, native_rms_norm=args.native_rms_norm)
     config["target"]["attn_implementation"] = "eager"  # Match the priced lookup preset.
+    execution = getattr(args, "execution", "eager")
+    if execution != "eager":
+        config["target"]["execution"] = execution
     with build_engine(config) as engine:
+        if execution == "cpu_graph":
+            print(f"Prepared cpu_graph in {engine.target.setup_ms:.2f} ms.")
         prompt_ids = engine.target.tokenizer.encode(text, add_special_tokens=True, truncation=False)
         start = perf_counter()
         if layouts is not None:
