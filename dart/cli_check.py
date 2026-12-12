@@ -12,9 +12,13 @@ from pathlib import Path
 from dart import __version__
 
 
+def _cpu_label(execution):
+    return {"eager": "CPU", "static": "CPU static", "cpu_graph": "CPU (cpu_graph)"}[execution]
+
+
 def _output_summary(report, seed, execution="eager"):
     total, failed = len(report.results), len(report.failures)
-    label = "CPU static" if execution == "static" else "CPU"
+    label = _cpu_label(execution)
     print(f"Synthetic {label} check: {total - failed}/{total} comparisons passed (seed {seed}).")
     for row in report.failures[:5]:
         index = "" if row.failure.index is None else f" at token {row.failure.index}"
@@ -22,7 +26,7 @@ def _output_summary(report, seed, execution="eager"):
     if failed > 5:
         print(f"{failed - 5} more failures; use --out to save the full report.")
     return {
-        "schema": f"dart-synthetic-check-v{2 if execution == 'static' else 1}",
+        "schema": f"dart-synthetic-check-v{1 if execution == 'eager' else 2}",
         "scope": f"tiny CPU {execution} output checks",
         "reference": "native HF greedy",
         "summary": {"cases": len({row.case.name for row in report.results}),
@@ -33,8 +37,8 @@ def _output_summary(report, seed, execution="eager"):
 
 def _state_summary(report, seed, execution="eager"):
     total, failed = len(report.steps), sum(not step.passed for step in report.steps)
-    label = "CPU static" if execution == "static" else "CPU"
-    schema = 2 if execution == "static" else 1
+    label = _cpu_label(execution)
+    schema = 1 if execution == "eager" else 2
     if not report.compute_entropy:
         label += " (no entropy)"
         schema = 3

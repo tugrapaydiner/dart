@@ -1,15 +1,19 @@
 import copy
+import json
 from contextlib import ExitStack, closing
 
 import pytest
 import torch
 import yaml
 
+from dart import cli
 from dart.models.cpu_graph import CpuGraphTarget
 from dart.models.target import TargetModel
 from dart.runtime import factory
 from dart.runtime.engine import DartEngine
+from dart.verification import synthetic
 from dart.verification.state_checks import RoundCase, _cache_pairs, check_verifier_state
+from dart.verification.synthetic_replay import load_state_replay
 from tests.conftest import build_tiny_target
 
 
@@ -198,3 +202,41 @@ def test_cpu_graph_config_rejects_incompatible_options_before_loading(monkeypatc
     monkeypatch.setattr(factory, "_build_target", lambda spec: pytest.fail("model loaded"))
     with pytest.raises(ValueError, match="CPU graph|require static or cuda_graph"):
         factory.build_target({"model": "tiny:17", "execution": "cpu_graph", option: value})
+
+
+@pytest.mark.parametrize("flags", [[], ["--state"], ["--state", "--no-entropy"]])
+def test_cpu_graph_synthetic_checks_and_replay(tmp_path, monkeypatch, capsys, flags):
+    path = tmp_path / "check.json"
+    targets, widths = [], []
+    prepare = CpuGraphTarget._prepare
+
+    def observe(target):
+        graph = prepare(target)
+        targets.append(target)
+
+        def run(x, *args):
+            widths.append(x.size(1))
+            return graph(x, *args)
+
+        return run
+
+    monkeypatch.setattr(CpuGraphTarget, "_prepare", observe)
+    monkeypatch.setattr(synthetic.LlamaForCausalLM, "from_pretrained", lambda *a, **kw: pytest.fail("loaded weights"))
+    rng = torch.random.get_rng_state()
+    assert cli.main(["check", "--synthetic", "--execution", "cpu_graph", *flags, "--out", str(path)]) == 0
+    assert "cpu_graph" in capsys.readouterr().out
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["execution"]["backend"] == "cpu_graph" and "cpu_graph" in data["reproduce"]
+    assert max(widths) > 1 and len(targets) == 1
+    if flags:
+        saved = load_state_replay(path)
+        assert saved.execution == "cpu_graph" and saved.compute_entropy == ("--no-entropy" not in flags)
+        assert saved.operations == synthetic.synthetic_state_operations()
+        widths.clear()
+        assert cli.main(["check", "--synthetic", "--state", "--replay", str(path)]) == 0
+        assert max(widths) > 1 and len(targets) == 2
+    else:
+        assert data["summary"]["passed"] == 24
+        assert {row["backend"] for row in data["results"]} == {"greedy", "block", "tree", "adaptive"}
+    assert all(t._closed and t._graph is None for t in targets)
+    assert torch.equal(rng, torch.random.get_rng_state())

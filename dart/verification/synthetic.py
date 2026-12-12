@@ -46,22 +46,28 @@ def synthetic_model_config() -> dict:
 
 def synthetic_execution_config(execution: str = "eager") -> dict:
     """Return the fixed CPU execution settings used by synthetic checks."""
-    if not isinstance(execution, str) or execution not in {"eager", "static"}:
-        raise ValueError("execution must be eager or static")
+    if not isinstance(execution, str) or execution not in {"eager", "static", "cpu_graph"}:
+        raise ValueError("execution must be eager, static or cpu_graph")
     if execution == "static":
         return {"backend": "static", "capacity": CONTEXT_LENGTH,
                 "max_block_tokens": 5, "capture_predictions": True}
-    return {"backend": "eager"}
+    return {"backend": execution}
 
 
 def _execution_target(target, execution, cleanup):
-    if execution == "static":
+    if execution == "cpu_graph":
+        from dart.models.cpu_graph import CpuGraphTarget
+
+        target = CpuGraphTarget(target)
+    elif execution == "static":
         from dart.models.replay import CudaGraphTarget
 
         options = synthetic_execution_config(execution)
         options.pop("backend")
         target = CudaGraphTarget(target, replay=False, **options)
-        cleanup.callback(target.close)
+    else:
+        return target
+    cleanup.callback(target.close)
     return target
 
 
@@ -170,7 +176,7 @@ def synthetic_state_operations(seed: int = 17, *, execution: str = "eager") -> t
         StateOperation("a", "forward", tokens(1)),
         StateOperation("a", "release"),
     )
-    if execution != "eager":
+    if execution == "static":
         steps = []
         for operation in operations:
             if operation.action == "tree":
@@ -278,8 +284,7 @@ def run_synthetic_state_check(
 ) -> StateSequenceCheck:
     """Check every live cache against independent HF state, without a checkpoint.
 
-    Release drops request state, not the target. Static execution closes its
-    workspace after the check. Neither CPU mode validates CUDA graph capture.
+    Release drops request state. Prepared CPU targets close after the check.
     """
     synthetic_execution_config(execution)
     if type(compute_entropy) is not bool:
@@ -302,9 +307,9 @@ def run_synthetic_check(
     """Check tiny CPU paths against a separate, unmodified HF model.
 
     A custom factory receives only the candidate target. It can expose another
-    eager decoder using the same weights. Eager checks greedy, block, tree and an
-    adaptive engine that switches draft length and block/tree verification per
-    round; static checks greedy, block, adaptive block rounds and capacity buckets.
+    eager decoder using the same weights. Eager and CPU graph checks cover
+    greedy, block, tree and adaptive verification. Static checks cover greedy,
+    block, adaptive block rounds and capacity buckets.
     Drafts follow the reference output with one wrong token per round. This is
     not a performance benchmark.
     """
@@ -323,14 +328,14 @@ def run_synthetic_check(
         expected = {case.name: tuple(decode(case)) for case in cases}
         sequences = [case.prompt + expected[case.name] for case in cases]
         if adapter_factory is None:
-            verifiers = ("block", "tree") if execution == "eager" else None  # Static targets verify blocks only.
+            verifiers = None if execution == "static" else ("block", "tree")
             planner = CostTableScheduler(SchedulerConfig(available_lanes=["synthetic"]), draft_lengths=(2, 4),
                                          verifiers=verifiers, warmup_rounds=1, retry_interval=3)
             engines = {"greedy": cleanup.enter_context(DartEngine(target)),
                        "block": cleanup.enter_context(DartEngine(target, _ReferenceDrafter(sequences))),
                        "adaptive": cleanup.enter_context(DartEngine(
                            target, lanes={"synthetic": _ReferenceDrafter(sequences)}, scheduler=planner))}
-            if execution == "eager":
+            if execution != "static":
                 engines["tree"] = cleanup.enter_context(
                     DartEngine(target, _ReferenceDrafter(sequences), verifier="tree"))
             else:

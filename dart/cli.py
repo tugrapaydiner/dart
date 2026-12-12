@@ -30,7 +30,7 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("--state", action="store_true", help="check interleaved request caches; requires --synthetic")
     check.add_argument("--no-entropy", action="store_true",
                        help="verify blocks and trees without entropy in synthetic state checks")
-    check.add_argument("--execution", choices=("eager", "static"),
+    check.add_argument("--execution", choices=("eager", "static", "cpu_graph"),
                        help="synthetic CPU backend; defaults to eager, or the saved backend with --replay")
     check.add_argument("--reduce", type=int, nargs="?", const=32, metavar="N",
                        help="shrink a state failure with 2-32 checks (default: 32); requires --synthetic --state")
