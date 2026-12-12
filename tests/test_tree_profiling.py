@@ -10,6 +10,7 @@ import torch
 from benchmarks import profiling, run_bench
 from dart import cli
 from dart.drafters.ngram import NGramDrafter
+from dart.models.cpu_graph import CpuGraphTarget
 from dart.models.replay import CapacityBuckets, CudaGraphTarget
 from dart.runtime import engine as runtime
 from dart.runtime.engine import DartEngine
@@ -61,6 +62,55 @@ def test_verifier_work_matches_model_inputs(monkeypatch, verifier, widths):
         for row in [*rows, report["summary"][name]]:
             assert (row["verify_target_calls"], row["verify_input_positions"]) == expected
     assert "_run_model" not in vars(target)
+
+
+@pytest.mark.parametrize("verifier,budget", [("tree", 7), ("block", 7), ("tree", 1)])
+def test_cpu_graph_profile_counts_only_verified_rows(monkeypatch, verifier, budget):
+    base, prompt = target_and_prompt()
+    drafter = NGramDrafter()
+    monkeypatch.setattr(drafter, "propose_tree", lambda history, count: DraftTree.from_branches([[0] * count, [1]]))
+    config = DecodeConfig(max_new_tokens=budget, draft_len=3)
+    with closing(CpuGraphTarget(base)) as target, DartEngine(target, drafter, verifier=verifier) as engine:
+        widths, graph = [], target._graph
+
+        def observe(x, *args):
+            widths.append(x.size(1))
+            return graph(x, *args)
+
+        monkeypatch.setattr(target, "_graph", observe)
+
+        def generate(ids):
+            widths.clear()  # Exclude the direct greedy control.
+            return engine.generate(ids, config)
+
+        assert generate(prompt).token_ids == [0] * budget
+        expected = widths.copy()
+        assert bool(expected) == (budget > 1)
+        if verifier == "tree" and expected:
+            assert expected[0] == 5
+        methods = {"hf_greedy": run_bench.build_hf_method(target, budget),
+                   "direct": run_bench.build_target_method(target, budget), "dart": generate}
+        report = profiling.profile_methods(methods, [prompt], target, {"dart": engine}, repeats=1)
+        assert widths == expected
+        for row in report["samples"]:
+            assert row["prefill_ms"] > 0
+            work = (len(expected), sum(expected)) if row["method"] == "dart" else (None, None)
+            assert (row["verify_target_calls"], row["verify_input_positions"]) == work
+        assert "_run_model" not in vars(target)
+        assert not target.model._forward_hooks and not target.model._forward_pre_hooks
+
+
+def test_cpu_graph_profiler_preserves_user_hooks():
+    base, prompt = target_and_prompt()
+    with closing(CpuGraphTarget(base)) as target, DartEngine(target) as engine:
+        methods = {"hf_greedy": run_bench.build_hf_method(target, 2),
+                   "dart": lambda ids: engine.generate(ids, DecodeConfig(max_new_tokens=2))}
+        with target.model.register_forward_hook(lambda *args: None) as hook:
+            with pytest.raises(ValueError, match="forward hooks"):
+                profiling.profile_methods(methods, [prompt], target, {"dart": engine}, repeats=1)
+            assert list(target.model._forward_hooks) == [hook.id]
+            assert not target.model._forward_pre_hooks and "_run_model" not in vars(target)
+        assert methods["dart"](prompt).token_ids == [0, 0]
 
 
 def test_verifier_work_counts_selected_replay_bucket(monkeypatch):

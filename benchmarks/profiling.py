@@ -7,6 +7,7 @@ from statistics import mean
 from unittest.mock import patch
 
 from benchmarks.timing import Method, synchronize, tokens
+from dart.models.cpu_graph import CpuGraphTarget
 from dart.models.replay import CapacityBuckets, CudaGraphTarget
 from dart.models.target import TargetModel
 from dart.runtime.engine import DartEngine
@@ -14,10 +15,40 @@ from dart.runtime.metrics import output_hash
 from dart.runtime.types import GenerationOutput
 
 
+def _observe_prefill(stack, target, stamp):
+    marks = []
+
+    def before_forward(*args):
+        if not marks:
+            marks.append(stamp())
+
+    def after_forward(*args):
+        if len(marks) == 1:
+            marks.append(stamp())
+
+    before_forward._dart_observer = after_forward._dart_observer = True
+    observers = stack.enter_context(ExitStack())
+    observers.callback(target.model.register_forward_pre_hook(before_forward).remove)
+    observers.callback(target.model.register_forward_hook(after_forward).remove)
+    if type(target) is CpuGraphTarget:
+        forward = target._run_model
+
+        @wraps(forward)
+        def first_forward(*args, **kwargs):
+            observers.close()  # Remove our HF hooks and this wrapper before graph validation.
+            before_forward()
+            output = forward(*args, **kwargs)
+            after_forward()
+            return output
+
+        observers.enter_context(patch.object(target, "_run_model", first_forward))
+    return marks
+
+
 def _verifier_work(stack, target):
     targets = target.buckets if isinstance(target, CapacityBuckets) else (target,)
     fields = ("verify_target_calls", "verify_input_positions")
-    if any(type(item) not in (TargetModel, CudaGraphTarget) for item in targets):
+    if any(type(item) not in (TargetModel, CpuGraphTarget, CudaGraphTarget) for item in targets):
         return dict.fromkeys(fields), lambda verify: verify
     totals = dict.fromkeys(fields, 0)
     verifying = False
@@ -82,16 +113,7 @@ def profile_methods(
     for repeat in range(repeats):
         for index, prompt in enumerate(prompts):
             for name, method in methods.items():
-                prefill = []
                 phases = {"draft_ms": 0.0, "verify_ms": 0.0}
-
-                def before_forward(module, args, marks=prefill):
-                    if not marks:
-                        marks.append(stamp())
-
-                def after_forward(module, args, output, marks=prefill):
-                    if len(marks) == 1:
-                        marks.append(stamp())
 
                 def timed(call, phase, totals=phases):
                     @wraps(call)
@@ -104,12 +126,10 @@ def profile_methods(
                     run._profiled_method = call
                     return run
 
-                before_forward._dart_observer = after_forward._dart_observer = True
                 with ExitStack() as stack:
-                    stack.callback(target.model.register_forward_pre_hook(before_forward).remove)
-                    stack.callback(target.model.register_forward_hook(after_forward).remove)
                     engine = engines.get(name)
                     work, observe = _verifier_work(stack, target if engine is not None else None)
+                    prefill = _observe_prefill(stack, target, stamp)
                     if engine is not None:
                         stack.enter_context(patch.object(engine, "_round_drafts", timed(engine._round_drafts, "draft_ms")))
                         resolver = timed_resolver(engine._resolve_verifier, timed, observe)
@@ -144,7 +164,9 @@ def profile_methods(
         }
     return {
         "scope": "separate diagnostic requests with synchronized phase barriers; excluded from headline latency",
-        "prefill_scope": "first target model forward, including cache construction inside the model",
+        "prefill_scope": ("first forward, including CPU graph validation on target calls"
+                          if type(target) is CpuGraphTarget else
+                          "first target model forward, including cache construction inside the model"),
         "decode_scope": "everything after that forward, including first-token selection and output decoding",
         "draft_verify_scope": "engine draft construction and verification calls; subsets of decode time, null for baselines without an engine",
         "verify_work_scope": "target forwards and input token positions during verification on built-in eager and replay targets",
