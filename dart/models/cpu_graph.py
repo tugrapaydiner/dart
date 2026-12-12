@@ -19,7 +19,7 @@ from transformers.models.llama.modeling_llama import (
 
 from dart.models.replay import _ReplayTarget
 from dart.models.rms_norm import TorchRMSNorm
-from dart.models.target import TargetModel
+from dart.models.target import _DYNAMIC_CACHE_UPDATE, _DYNAMIC_LAYER_UPDATE, TargetModel
 
 
 class _LayerCache:
@@ -138,7 +138,8 @@ class CpuGraphTarget(_ReplayTarget):
         return (type(cache) is DynamicCache and not cache.offloading and size <= 16
                 and 0 < state.seq_len <= len(self._positions) - size
                 and (mask is None or mask.ndim == 4) and len(cache.layers) == self._depth
-                and "update" not in vars(cache)
+                and DynamicCache.update is _DYNAMIC_CACHE_UPDATE and "update" not in vars(cache)
+                and DynamicLayer.update is _DYNAMIC_LAYER_UPDATE
                 and all(type(layer) is DynamicLayer and "update" not in vars(layer) for layer in cache.layers))
 
     def _run_model(self, state, *, last_logits_only=False, **kwargs):

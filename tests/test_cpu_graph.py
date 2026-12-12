@@ -117,6 +117,65 @@ def test_cpu_graph_wide_blocks_and_custom_updates_use_eager(monkeypatch):
         check_cache(state, ref)
 
 
+@pytest.mark.parametrize("level", ["cache", "layer"])
+@pytest.mark.parametrize("tree", [False, True])
+def test_cpu_graph_custom_update_class_matches_eager(monkeypatch, level, tree):
+    base = build_tiny_target()
+    base.record_hidden = tree
+    reference = TargetModel(copy.deepcopy(base.model), record_hidden=tree)
+    with closing(CpuGraphTarget(base)) as target:
+        state, _ = target.prefill([5, 6])
+        ref, _ = reference.prefill([5, 6])
+        cls = type(state.cache if level == "cache" else state.cache.layers[0])
+        update = cls.update
+
+        def change_values(self, key_states, value_states, *args, **kwargs):
+            return update(self, key_states, -value_states, *args, **kwargs)
+
+        with monkeypatch.context() as changes:
+            changes.setattr(cls, "update", change_values)
+            if tree:
+                branch = ([7], [8, 9, 10], [-1, -1, 1])
+                actual = target.forward_tree(state, *branch)
+                expected = reference.forward_tree(ref, *branch)
+                torch.testing.assert_close(target.last_hidden_block, reference.last_hidden_block)
+                target.gather_tree_tail(state, 3, [1, 2])
+                reference.gather_tree_tail(ref, 3, [1, 2])
+            else:
+                actual = target.forward_block(state, [7, 9, 10])
+                expected = reference.forward_block(ref, [7, 9, 10])
+            torch.testing.assert_close(actual, expected)
+            check_cache(state, ref)
+
+        assert target._can_replay(state, 1, None)
+        torch.testing.assert_close(target.forward_block(state, [11]), reference.forward_block(ref, [11]))
+        check_cache(state, ref)
+
+
+def test_cpu_graph_custom_update_class_failure_stays_local(monkeypatch):
+    base = build_tiny_target()
+    base.record_hidden = True
+    with closing(CpuGraphTarget(base)) as target:
+        state, _ = target.prefill([5, 6])
+        idle, _ = target.prefill([8])
+        cls = type(state.cache.layers[0])
+        update = cls.update
+
+        def interrupt(self, *args, **kwargs):
+            update(self, *args, **kwargs)
+            raise RuntimeError("interrupted cache update")
+
+        with monkeypatch.context() as changes:
+            changes.setattr(cls, "update", interrupt)
+            with pytest.raises(RuntimeError, match="interrupted cache update"):
+                target.forward_block(state, [7])
+        assert target.last_hidden_block is None
+        with pytest.raises(RuntimeError, match="invalid"):
+            target.forward_block(state, [7])
+        target.forward_block(idle, [9])
+        assert idle.seq_len == 2
+
+
 @pytest.mark.parametrize("setting", ["training", "weight", "layer", "hook", "scaling", "autocast"])
 def test_cpu_graph_rejects_changes_before_cache_write(setting, monkeypatch):
     base = build_tiny_target()

@@ -43,6 +43,8 @@ except ImportError as e:  # pragma: no cover
 
 _LLAMA_LM_FORWARD = LlamaForCausalLM.forward
 _LLAMA_MODEL_FORWARD = LlamaModel.forward
+_DYNAMIC_CACHE_UPDATE = DynamicCache.update
+_DYNAMIC_LAYER_UPDATE = DynamicLayer.update
 
 
 def _native_method(method, target, original):
