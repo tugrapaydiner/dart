@@ -120,9 +120,10 @@ def lookup_cost_tables(tables: Mapping | None) -> dict:
 
 
 class _History:
-    def __init__(self, eos: frozenset[int], copy_window: int = 8, root_widths=_ROOT_WIDTHS) -> None:
+    def __init__(self, eos: frozenset[int], copy_depth: int = 8, root_widths=_ROOT_WIDTHS) -> None:
         self.eos = eos
-        self.copy_window = copy_window
+        self.copy_depth = copy_depth
+        self.copy_window = max(8, copy_depth)  # Compare eight tokens to distinguish branches.
         self.root_widths = root_widths
         self.tokens: list[int] = []
         self.positions: dict[int, list[int]] = defaultdict(list)
@@ -227,7 +228,7 @@ class _History:
             stop = next((i for i, token in enumerate(branch) if token in self.eos), len(branch))
             if stop:
                 paths.append(branch[:stop])  # A matching EOS already ends the target step.
-        offers = {"copy": (paths[0],)} if paths else {}
+        offers = {"copy": (paths[0][:self.copy_depth],)} if paths and self.copy_depth else {}
         pair = tuple(dict.fromkeys(path[:4] for path in paths))
         if len(pair) == 2:
             offers["pair"] = pair
@@ -358,7 +359,7 @@ class AdaptiveLookupDrafter:
         tables = lookup_cost_tables(raw)
         self._block = tables["block_costs"]
         self._copy_widths = tuple(rows - 1 for rows in sorted(self._block) if rows > 1)
-        self._copy_window = max(8, max(self._block) - 1)
+        self._copy_depth = max(self._block) - 1
         for rows, curve in tables.get("block_outcomes", {}).items():
             self._block[rows] = _outcome_price(curve)
         self._tree = tables["tree_costs"]
@@ -435,7 +436,7 @@ class AdaptiveLookupDrafter:
             return ()  # A later round can index the confirmed prefix if its budget grows.
         history = getattr(self._request, "history", None)
         if history is None or history.eos != eos or committed[:len(history.tokens)] != history.tokens:
-            history = _History(eos, self._copy_window, self._root_widths)
+            history = _History(eos, self._copy_depth, self._root_widths)
         for token in committed[len(history.tokens):]:
             history.append(token)
         if hasattr(self._request, "history"):

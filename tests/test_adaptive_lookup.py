@@ -441,6 +441,25 @@ def test_uses_recent_branches_and_prices_the_clipped_shape():
     assert drafter.propose(tokens, 2) == [7, 3]
 
 
+@pytest.mark.parametrize("depth", [0, 2, 4, 8])
+def test_copy_feedback_stops_at_priced_depth(depth):
+    blocks = {1: 2}
+    if depth:
+        blocks[depth + 1] = 1
+    drafter = AdaptiveLookupDrafter(blocks, {9: 0.01})
+    left, right = list(range(2, 10)), list(range(12, 20))
+    tokens = [31, 1, *left, 32, 1, *left, 33, 1, *right, 34, 1]
+    drafter.after_prefill()
+    expected = DraftTree.from_branches([right[:4], left[:4]])
+    assert drafter.propose_tree(tokens, 8) == expected
+    history = drafter._request.history
+    steps = {step for _, name, step in history.survival if name == "copy"}
+    assert steps == set(range(1, depth + 1))
+    assert all(len(path) <= depth for _, name, _, paths in history.pending if name == "copy" for path in paths)
+    if depth:
+        assert drafter.propose(tokens, depth) == right[:depth]
+
+
 def test_copy_feedback_starts_one_record_for_the_first_branch():
     history = _History(frozenset())
     counts = set()
