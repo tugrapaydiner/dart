@@ -52,6 +52,45 @@ def test_interleaved_block_and_branching_tree_rounds(models):
     assert report.passed, report
 
 
+def reuse_cache_rows():
+    buffers = {}
+
+    def reuse(module, args, output):
+        if output.past_key_values is not None:
+            layer = output.past_key_values.layers[0]
+            for name in ("keys", "values"):
+                rows = getattr(layer, name)
+                buffer = buffers.setdefault((name, rows.shape), rows)
+                setattr(layer, name, buffer.copy_(rows))
+
+    return reuse
+
+
+@pytest.mark.parametrize("action", ["prefill", "forward", "crop", "block", "tree"])
+def test_reused_reference_rows_preserve_idle_request(models, action):
+    target, reference = models
+    if action == "prefill":
+        operations = [Op("a", "prefill", (5, 6, 7))]
+    elif action == "crop":
+        operations = [Op("a", "prefill", (5, 6, 7, 8)), Op("a", "crop", length=3)]
+    else:
+        operations = [Op("a", "prefill", (5, 6)), Op("a", action, (7,))]
+    operations.append(Op("b", "prefill", (17, 19, 23)))
+    with reference.register_forward_hook(reuse_cache_rows()):
+        report = check_state_sequence(target, reference, operations)
+    assert report.passed, report
+
+
+def test_reused_reference_rows_do_not_hide_candidate_aliasing(models):
+    target, reference = models
+    operations = [Op("a", "prefill", (5, 6, 7)), Op("b", "prefill", (17, 19, 23))]
+    with reference.register_forward_hook(reuse_cache_rows()), target.model.register_forward_hook(reuse_cache_rows()):
+        report = check_state_sequence(target, reference, operations)
+    assert report.steps[0].passed
+    assert kinds(report.steps[1], "a") == {"cache_values"}
+    assert not kinds(report.steps[1], "b")
+
+
 def test_idle_request_value_corruption_is_detected_immediately(models, monkeypatch):
     target, _ = models
     prefill, forward = target.prefill, target.forward_block

@@ -14,6 +14,7 @@ from dart.verification.state_checks import (
     _cache_failures,
     _cache_pairs,
     _check_reference_storage,
+    _copy_rows,
     _finite_matches,
     _hidden_failures,
     _reference_forward,
@@ -201,7 +202,8 @@ def check_state_sequence(target, reference_model, operations: Sequence[StateOper
                 if operation.expect_error is not None:
                     record("missing_exception", f"expected {operation.expect_error}")
                 else:
-                    prefixes[request], reference_caches[request] = tuple(next_prefix), reference_cache
+                    prefixes[request] = tuple(next_prefix)
+                    reference_caches[request] = _copy_rows(reference_cache)  # Later forwards can reuse the buffers.
                     try:
                         if wanted is not None:
                             if logits.shape != wanted.shape:
