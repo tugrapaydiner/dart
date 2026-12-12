@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from contextlib import ExitStack
 from functools import wraps
@@ -12,7 +14,7 @@ from dart.models.replay import CapacityBuckets, CudaGraphTarget
 from dart.models.target import TargetModel
 from dart.runtime.engine import DartEngine
 from dart.runtime.metrics import output_hash
-from dart.runtime.types import GenerationOutput
+from dart.runtime.types import DraftTree, GenerationOutput
 
 
 def _observe_prefill(stack, target, stamp):
@@ -45,11 +47,26 @@ def _observe_prefill(stack, target, stamp):
     return marks
 
 
-def _verifier_work(stack, target):
+def _proposal(name, drafts):
+    tokens, parents = (drafts.tokens, drafts.parent) if isinstance(drafts, DraftTree) else (drafts, ())
+    for values in (tokens, parents):
+        if type(values) not in (list, tuple) or any(type(v) is not int for v in values):
+            return None  # Avoid reading tensors back from the device.
+    return name, tuple(tokens), tuple(parents)
+
+
+def _proposal_hash(proposals):
+    if not proposals or None in proposals:
+        return None
+    payload = json.dumps(proposals, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _verifier_work(stack, target, proposals):
     targets = target.buckets if isinstance(target, CapacityBuckets) else (target,)
     fields = ("verify_target_calls", "verify_input_positions")
     if any(type(item) not in (TargetModel, CpuGraphTarget, CudaGraphTarget) for item in targets):
-        return dict.fromkeys(fields), lambda verify: verify
+        return dict.fromkeys(fields), lambda verify, name: verify
     totals = dict.fromkeys(fields, 0)
     verifying = False
 
@@ -68,13 +85,14 @@ def _verifier_work(stack, target):
         for name in names:  # Count the selected dispatch without changing verifier routing.
             stack.enter_context(patch.object(item, name, observe(getattr(item, name))))
 
-    def during_verification(verify):
+    def during_verification(verify, name):
         @wraps(verify)
-        def run(*args, **kwargs):
+        def run(target, state, pending, drafts, **kwargs):
             nonlocal verifying
+            proposals.append(_proposal(name, drafts))
             previous, verifying = verifying, True
             try:
-                return verify(*args, **kwargs)
+                return verify(target, state, pending, drafts, **kwargs)
             finally:
                 verifying = previous
         return run
@@ -103,8 +121,8 @@ def profile_methods(
 
     def timed_resolver(resolve, timer, observe):
         @wraps(resolve)
-        def wrapped(*args, **kwargs):
-            return timer(observe(resolve(*args, **kwargs)), "verify_ms")
+        def wrapped(name, needs_entropy):
+            return observe(timer(resolve(name, needs_entropy), "verify_ms"), name)
         wrapped._profiled_method = resolve
         return wrapped
 
@@ -128,7 +146,8 @@ def profile_methods(
 
                 with ExitStack() as stack:
                     engine = engines.get(name)
-                    work, observe = _verifier_work(stack, target if engine is not None else None)
+                    proposals = []
+                    work, observe = _verifier_work(stack, target if engine is not None else None, proposals)
                     prefill = _observe_prefill(stack, target, stamp)
                     if engine is not None:
                         stack.enter_context(patch.object(engine, "_round_drafts", timed(engine._round_drafts, "draft_ms")))
@@ -146,6 +165,7 @@ def profile_methods(
                 samples.append({
                     "method": name, "prompt_index": index, "repeat": repeat,
                     "tokens": len(tokens(output)), "output_hash": output_hash(tokens(output)),
+                    "proposal_hash": _proposal_hash(proposals),
                     "request_ms": (end - start) * 1_000,
                     "setup_ms": (prefill[0] - start) * 1_000,
                     "prefill_ms": (prefill[1] - prefill[0]) * 1_000,
@@ -170,6 +190,7 @@ def profile_methods(
         "decode_scope": "everything after that forward, including first-token selection and output decoding",
         "draft_verify_scope": "engine draft construction and verification calls; subsets of decode time, null for baselines without an engine",
         "verify_work_scope": "target forwards and input token positions during verification on built-in eager and replay targets",
+        "proposal_hash_scope": "SHA-256 of ordered verifier names, draft IDs and parents per round, null for missing or unsupported proposals",
         "policy_scope": "phase barriers can change adaptive decisions; these requests are separate from headline timing",
         "repeats": repeats, "samples": samples, "summary": summary,
     }

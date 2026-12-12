@@ -29,6 +29,61 @@ def target_and_prompt():
     return target, [5, 6, 7, 0, 3, 5, 6, 7, 0, 4, 5, 6, 7]
 
 
+def test_proposal_hash_distinguishes_rejected_tokens_and_edges(monkeypatch):
+    target, prompt = target_and_prompt()
+    drafter = NGramDrafter()
+    config = DecodeConfig(max_new_tokens=4, draft_len=2)
+    methods = {"hf_greedy": run_bench.build_hf_method(target, 4)}
+    with DartEngine(target, drafter, verifier="tree") as engine:
+        def method(token, parent):
+            def generate(ids):
+                tree = DraftTree([1, 3, token], [-1, -1, parent])
+                monkeypatch.setattr(drafter, "propose_tree", lambda history, count: tree)
+                return engine.generate(ids, config)
+            return generate
+
+        methods.update(first=method(4, 0), same=method(4, 0), token=method(5, 0), edge=method(4, 1))
+        engines = dict.fromkeys(("first", "same", "token", "edge"), engine)
+        report = profiling.profile_methods(methods, [prompt], target, engines, repeats=2)
+    rows = report["samples"]
+    assert len({row["output_hash"] for row in rows}) == 1
+    assert {row["verify_input_positions"] for row in rows if row["method"] in engines} == {8}
+    hashes = {row["method"]: row["proposal_hash"] for row in rows}
+    assert all(row["proposal_hash"] == hashes[row["method"]] for row in rows)
+    assert hashes["hf_greedy"] is None and hashes["first"] == hashes["same"]
+    assert len({hashes["first"], hashes["token"], hashes["edge"]}) == 3
+    assert all(len(bytes.fromhex(hashes[name])) == 32 for name in engines)
+
+
+def test_proposal_hash_keeps_round_boundaries_and_verifier(monkeypatch):
+    target, prompt = target_and_prompt()
+
+    def profile(verifier, rounds, budget=5):
+        drafter = NGramDrafter()
+        monkeypatch.setattr(drafter, "propose", lambda ids, count: rounds[len(ids) - len(prompt) - 1])
+        with DartEngine(target, drafter, verifier=verifier) as engine:
+            methods = {"dart": lambda ids: engine.generate(ids, DecodeConfig(max_new_tokens=budget, draft_len=2))}
+            report = profiling.profile_methods(methods, [prompt], target, {"dart": engine}, reference="dart", repeats=1)
+        return report["samples"][0]["proposal_hash"]
+
+    rounds = [[1, 3], [4], []]
+    first = profile("block", rounds)
+    assert first != profile("block", [[1], [3, 4], []])
+    assert first != profile("reference", rounds)
+    assert profile("block", [], budget=2) is not None  # A greedy round still submits an empty draft.
+    assert profile("block", [], budget=1) is None
+
+
+def test_proposal_hash_snapshots_inputs_without_reading_device_tokens():
+    tree = DraftTree([1, 2], [-1, 0])
+    saved = profiling._proposal("tree", tree)
+    tree.tokens[1] = 3
+    tree.parent[1] = -1
+    assert saved == ("tree", (1, 2), (-1, 0))
+    unavailable = profiling._proposal("block", [torch.empty((), dtype=torch.long, device="meta")])
+    assert profiling._proposal_hash([saved, unavailable]) is None
+
+
 @pytest.mark.parametrize("verifier,widths", [("block", [4, 2]), ("reference", [1] * 6), ("tree", [5, 3])])
 def test_verifier_work_matches_model_inputs(monkeypatch, verifier, widths):
     target, prompt = target_and_prompt()
@@ -256,8 +311,11 @@ def test_cli_profiles_adaptive_and_fixed_tree_methods(policy_model, monkeypatch,
         if sample["method"] in {"dart", "target_only", *report["policy_controls"]}:
             assert sample["draft_ms"] >= 0 and sample["verify_ms"] > 0
             assert 0 < sample["verify_target_calls"] <= sample["verify_input_positions"]
+            assert sample["proposal_hash"]
         else:
             assert sample["draft_ms"] is None and sample["verify_ms"] is None
             assert sample["verify_target_calls"] is None and sample["verify_input_positions"] is None
+            assert sample["proposal_hash"] is None
+    assert all("proposal_hash" not in sample for sample in report["timing"]["samples"])
     assert partial["timing"] == report["timing"] and "profile" not in partial
     assert "adaptive" in report["profile"]["policy_scope"]
