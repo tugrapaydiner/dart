@@ -3,9 +3,12 @@ from contextlib import ExitStack, closing
 
 import pytest
 import torch
+import yaml
 
 from dart.models.cpu_graph import CpuGraphTarget
 from dart.models.target import TargetModel
+from dart.runtime import factory
+from dart.runtime.engine import DartEngine
 from dart.verification.state_checks import RoundCase, _cache_pairs, check_verifier_state
 from tests.conftest import build_tiny_target
 
@@ -164,3 +167,34 @@ def test_cpu_graph_requires_eager_attention():
     base.model.config._attn_implementation = "sdpa"
     with pytest.raises(ValueError, match="eager"):
         CpuGraphTarget(base)
+
+
+def test_cpu_graph_config_builds_owned_engine(tmp_path):
+    config = {
+        "target": {"model": "tiny:17", "execution": "cpu_graph", "record_hidden": True},
+        "verifier": "tree",
+        "lanes": {"adaptive_lookup": {"block_costs": {1: 1, 5: 2}, "tree_costs": {5: 1}}},
+        "decode": {"draft_len": 4, "max_new_tokens": 6},
+    }
+    path = tmp_path / "engine.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with DartEngine.from_config(str(path)) as engine:
+        target = engine.target
+        assert isinstance(target, CpuGraphTarget) and target.record_hidden
+        assert target.execution_backend == "cpu_graph"
+        reference = factory.build_target({"model": "tiny:17"})
+        for prompt in ([5, 7, 5, 6, 5], [10, 11]):
+            assert engine.generate(prompt).token_ids == reference.greedy_generate(prompt, 6)
+    with pytest.raises(RuntimeError, match="closed"):
+        target.prefill([5])
+
+
+@pytest.mark.parametrize("option,value", [
+    ("device", "cuda"), ("precision", "fp16"), ("attn_implementation", "sdpa"),
+    ("cache_capacity", 64), ("cache_capacity", [16, 32]), ("max_block_tokens", 4),
+    ("capture_predictions", True), ("replay_block_sizes", [1]), ("greedy_chunk_sizes", [2]),
+])
+def test_cpu_graph_config_rejects_incompatible_options_before_loading(monkeypatch, option, value):
+    monkeypatch.setattr(factory, "_build_target", lambda spec: pytest.fail("model loaded"))
+    with pytest.raises(ValueError, match="CPU graph|require static or cuda_graph"):
+        factory.build_target({"model": "tiny:17", "execution": "cpu_graph", option: value})
