@@ -116,6 +116,8 @@ def test_verifier_work_matches_model_inputs(monkeypatch, verifier, widths):
         rows = [row for row in report["samples"] if row["method"] == name]
         for row in [*rows, report["summary"][name]]:
             assert (row["verify_target_calls"], row["verify_input_positions"]) == expected
+            assert row["verify_cpu_graph_calls"] is None and row["verify_cpu_graph_positions"] is None
+        assert all(row["verify_cpu_fallbacks"] is None for row in rows)
     assert "_run_model" not in vars(target)
 
 
@@ -151,8 +153,41 @@ def test_cpu_graph_profile_counts_only_verified_rows(monkeypatch, verifier, budg
             assert row["prefill_ms"] > 0
             work = (len(expected), sum(expected)) if row["method"] == "dart" else (None, None)
             assert (row["verify_target_calls"], row["verify_input_positions"]) == work
+            assert (row["verify_cpu_graph_calls"], row["verify_cpu_graph_positions"]) == work
+            assert row["verify_cpu_fallbacks"] == ({} if row["method"] == "dart" else None)
         assert "_run_model" not in vars(target)
         assert not target.model._forward_hooks and not target.model._forward_pre_hooks
+
+
+def test_profile_reports_cpu_fallbacks(monkeypatch):
+    base, prompt = target_and_prompt()
+    base.model.config.max_position_embeddings = len(prompt) + 3
+    drafter = NGramDrafter()
+    tree = DraftTree.from_branches([[7], [8], [9]])
+    monkeypatch.setattr(drafter, "propose_tree", lambda history, count: tree)
+    config = DecodeConfig(max_new_tokens=3, draft_len=1)
+    with closing(CpuGraphTarget(base)) as target, DartEngine(target, drafter, verifier="tree") as engine:
+        widths, graph = [], target._graph
+
+        def observe(x, *args):
+            widths.append(x.size(1))
+            return graph(x, *args)
+
+        monkeypatch.setattr(target, "_graph", observe)
+        methods = {"hf_greedy": run_bench.build_hf_method(target, 3), "tree": lambda ids: engine.generate(ids, config)}
+        report = profiling.profile_methods(methods, [prompt, prompt[:-1]], target, {"tree": engine}, repeats=2)
+        assert widths == [1, 4, 1] * 2  # Only the shorter prompt fits the packed tree.
+        rows = [row for row in report["samples"] if row["method"] == "tree"]
+        assert len(rows) == 4
+        for row in rows:
+            fits = row["prompt_index"] == 1
+            assert (row["verify_target_calls"], row["verify_input_positions"]) == (2, 5)
+            work = (row["verify_cpu_graph_calls"], row["verify_cpu_graph_positions"])
+            assert work == ((2, 5) if fits else (1, 1))
+            assert row["verify_cpu_fallbacks"] == ({} if fits else {"context": 1})
+        summary = report["summary"]["tree"]
+        assert (summary["verify_cpu_graph_calls"], summary["verify_cpu_graph_positions"]) == (1.5, 3)
+        assert "_replay_fallback" not in vars(target)
 
 
 def test_cpu_graph_profiler_preserves_user_hooks():
@@ -165,6 +200,7 @@ def test_cpu_graph_profiler_preserves_user_hooks():
                 profiling.profile_methods(methods, [prompt], target, {"dart": engine}, repeats=1)
             assert list(target.model._forward_hooks) == [hook.id]
             assert not target.model._forward_pre_hooks and "_run_model" not in vars(target)
+            assert "_replay_fallback" not in vars(target)
         assert methods["dart"](prompt).token_ids == [0, 0]
 
 

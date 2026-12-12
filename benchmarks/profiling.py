@@ -65,10 +65,29 @@ def _proposal_hash(proposals):
 def _verifier_work(stack, target, proposals):
     targets = target.buckets if isinstance(target, CapacityBuckets) else (target,)
     fields = ("verify_target_calls", "verify_input_positions")
+    cpu_fields = ("verify_cpu_graph_calls", "verify_cpu_graph_positions", "verify_cpu_fallbacks")
     if any(type(item) not in (TargetModel, CpuGraphTarget, CudaGraphTarget) for item in targets):
-        return dict.fromkeys(fields), lambda verify, name: verify
-    totals = dict.fromkeys(fields, 0)
+        return dict.fromkeys(fields + cpu_fields), lambda verify, name: verify
+    totals = dict.fromkeys(fields, 0) | dict.fromkeys(cpu_fields)
     verifying = False
+
+    if type(target) is CpuGraphTarget:
+        fallback = target._replay_fallback
+        reasons = {}
+        totals.update(verify_cpu_graph_calls=0, verify_cpu_graph_positions=0, verify_cpu_fallbacks=reasons)
+
+        @wraps(fallback)
+        def dispatch(state, size, mask, **kwargs):
+            reason = fallback(state, size, mask, **kwargs)
+            if verifying:
+                if reason is None:
+                    totals["verify_cpu_graph_calls"] += 1
+                    totals["verify_cpu_graph_positions"] += size
+                else:
+                    reasons[reason] = reasons.get(reason, 0) + 1
+            return reason
+
+        stack.enter_context(patch.object(target, "_replay_fallback", dispatch))
 
     def observe(forward):
         @wraps(forward)
@@ -174,7 +193,7 @@ def profile_methods(
                     **work,
                 })
     fields = ("request_ms", "setup_ms", "prefill_ms", "decode_ms", "draft_ms", "verify_ms",
-              "verify_target_calls", "verify_input_positions")
+              "verify_target_calls", "verify_input_positions", "verify_cpu_graph_calls", "verify_cpu_graph_positions")
     summary = {}
     for name in methods:
         rows = [row for row in samples if row["method"] == name]
@@ -190,6 +209,7 @@ def profile_methods(
         "decode_scope": "everything after that forward, including first-token selection and output decoding",
         "draft_verify_scope": "engine draft construction and verification calls; subsets of decode time, null for baselines without an engine",
         "verify_work_scope": "target forwards and input token positions during verification on built-in eager and replay targets",
+        "verify_cpu_scope": "CPU graph calls and input positions during verification, with eager calls counted by first fallback reason per sample",
         "proposal_hash_scope": "SHA-256 of ordered verifier names, draft IDs and parents per round, null for missing or unsupported proposals",
         "policy_scope": "phase barriers can change adaptive decisions; these requests are separate from headline timing",
         "repeats": repeats, "samples": samples, "summary": summary,

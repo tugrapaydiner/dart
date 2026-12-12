@@ -98,6 +98,18 @@ def test_cpu_graph_context_and_physical_width(monkeypatch):
         check_cache(state, ref)
 
 
+def test_cpu_graph_replay_guard_reasons(monkeypatch):
+    with closing(CpuGraphTarget(build_tiny_target())) as target:
+        state, _ = target.prefill([5, 6])
+        assert target._replay_fallback(state, 16, None) is None
+        assert target._replay_fallback(state, 17, None) == "width"
+        assert target._replay_fallback(state, 1, torch.ones(1, 3)) == "mask"
+        assert target._replay_fallback(None, 1, None) == "cache"
+        assert target._replay_fallback(state, 1, None, last_logits_only=True) == "last_logits_only"
+        monkeypatch.setattr(state.cache.layers[0], "update", state.cache.layers[0].update)
+        assert target._replay_fallback(state, 1, None) == "cache_update"
+
+
 def test_cpu_graph_wide_blocks_and_custom_updates_use_eager(monkeypatch):
     base = build_tiny_target()
     with closing(CpuGraphTarget(base)) as target:
@@ -147,7 +159,7 @@ def test_cpu_graph_custom_update_class_matches_eager(monkeypatch, level, tree):
             torch.testing.assert_close(actual, expected)
             check_cache(state, ref)
 
-        assert target._can_replay(state, 1, None)
+        assert target._replay_fallback(state, 1, None) is None
         torch.testing.assert_close(target.forward_block(state, [11]), reference.forward_block(ref, [11]))
         check_cache(state, ref)
 

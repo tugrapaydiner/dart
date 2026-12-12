@@ -133,14 +133,25 @@ class CpuGraphTarget(_ReplayTarget):
                 raise RuntimeError("CPU graph did not match eager layers")
         return graph
 
-    def _can_replay(self, state, size, mask):
+    def _replay_fallback(self, state, size, mask, *, last_logits_only=False) -> str | None:
+        if last_logits_only:
+            return "last_logits_only"
         cache = state.cache if state is not None else None
-        return (type(cache) is DynamicCache and not cache.offloading and size <= 16
-                and 0 < state.seq_len <= len(self._positions) - size
-                and (mask is None or mask.ndim == 4) and len(cache.layers) == self._depth
-                and DynamicCache.update is _DYNAMIC_CACHE_UPDATE and "update" not in vars(cache)
-                and DynamicLayer.update is _DYNAMIC_LAYER_UPDATE
-                and all(type(layer) is DynamicLayer and "update" not in vars(layer) for layer in cache.layers))
+        if type(cache) is not DynamicCache or cache.offloading:
+            return "cache"
+        if size > 16:
+            return "width"
+        if not 0 < state.seq_len <= len(self._positions) - size:
+            return "context"
+        if mask is not None and mask.ndim != 4:
+            return "mask"
+        if len(cache.layers) != self._depth:
+            return "cache_depth"
+        if (DynamicCache.update is not _DYNAMIC_CACHE_UPDATE or "update" in vars(cache)
+                or DynamicLayer.update is not _DYNAMIC_LAYER_UPDATE
+                or any(type(layer) is not DynamicLayer or "update" in vars(layer) for layer in cache.layers)):
+            return "cache_update"
+        return None
 
     def _run_model(self, state, *, last_logits_only=False, **kwargs):
         with self._lock:
@@ -150,7 +161,7 @@ class CpuGraphTarget(_ReplayTarget):
             try:
                 mask = kwargs.get("attention_mask")
                 model = self.model.model
-                if last_logits_only or not self._can_replay(state, size, mask):
+                if self._replay_fallback(state, size, mask, last_logits_only=last_logits_only) is not None:
                     if not self.record_hidden:
                         return super()._run_model(state, last_logits_only=last_logits_only, **kwargs)
                     cache = state.cache if state is not None else None
