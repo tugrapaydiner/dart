@@ -349,7 +349,54 @@ def _validate_greedy_chunks(sizes, capture_predictions):
         raise ValueError("greedy chunks require capture_predictions=True")
 
 
-class CudaGraphTarget(TargetModel):
+class _ReplayTarget(TargetModel):
+    def _bind_model(self):
+        self._model_signature = self._signature()
+        self._layer_settings = self._settings_signature()
+        self._model_tensors = tuple(tensor.detach() for tensor in (*self.model.parameters(), *self.model.buffers()))
+
+    def _signature(self):
+        pending, seen = [self.model], set()
+        storage, layers, bindings = [], [], []
+        while pending:
+            module = pending.pop()
+            module_id = id(module)
+            if module is None or module_id in seen:
+                layers.append(module_id)  # Shared and empty slots still count in traversal order.
+                continue
+            seen.add(module_id)
+            children = module._modules
+            pending.extend(children.values())
+            for kind, registry in (("parameter", module._parameters), ("buffer", module._buffers)):
+                for name, tensor in registry.items():
+                    if tensor is not None:
+                        bindings.append((module_id, kind, name))
+                        storage.append((tensor.data_ptr(), tensor.device, tensor.dtype, tensor.shape, tensor.stride()))
+            layers.append((module_id, module, type(module), module.training, tuple(children)))
+        return tuple(storage), tuple(layers), tuple(bindings)
+
+    def _settings_signature(self):
+        return tuple((module.__dict__, name, _setting_value(module.__dict__[name]))
+                     for module in self.model.modules() for name in sorted(module.__dict__.keys() & _LAYER_SETTINGS))
+
+    def _check_model(self):
+        signature = self._signature()
+        if signature[0] != self._model_signature[0]:
+            raise ValueError("model tensor storage changed; prepare a new replay target")
+        if signature[1] != self._model_signature[1] or any(
+            not _same_setting(attributes.get(name), saved) for attributes, name, saved in self._layer_settings
+        ):
+            raise ValueError("model layer settings changed; prepare a new replay target")
+        if signature[2] != self._model_signature[2]:
+            raise ValueError("model tensor bindings changed; prepare a new replay target")
+
+    def _release_model(self):
+        self._model_tensors = ()
+        self._model_signature = ()
+        self._layer_settings = ()
+
+
+class CudaGraphTarget(_ReplayTarget):
     """Opt-in FP32 Llama replay for transformers >= 5.16.1.
 
     Graph construction includes warmup and capture; prepare with no other CUDA work
@@ -408,9 +455,7 @@ class CudaGraphTarget(TargetModel):
         self._lock = threading.RLock()
         self._closed = False
         self._stream = torch.cuda.current_stream(next(self.model.parameters()).device) if device == "cuda" else None
-        self._model_signature = self._signature()
-        self._layer_settings = self._settings_signature()
-        self._model_tensors = tuple(tensor.detach() for tensor in (*self.model.parameters(), *self.model.buffers()))
+        self._bind_model()
         self._workspace = _Workspace(self.model, capacity)
         self._writable_strides = None  # The workspace fixes the required shape.
         self._workspace_end = max((*sizes, *greedy_chunk_sizes), default=0) if replay else 0
@@ -442,30 +487,6 @@ class CudaGraphTarget(TargetModel):
     def greedy_chunk_sizes(self):
         return self._greedy_chunk_sizes
 
-    def _signature(self):
-        pending, seen = [self.model], set()
-        storage, layers, bindings = [], [], []
-        while pending:
-            module = pending.pop()
-            module_id = id(module)
-            if module is None or module_id in seen:
-                layers.append(module_id)  # Shared and empty slots still count in traversal order.
-                continue
-            seen.add(module_id)
-            children = module._modules
-            pending.extend(children.values())
-            for kind, registry in (("parameter", module._parameters), ("buffer", module._buffers)):
-                for name, tensor in registry.items():
-                    if tensor is not None:
-                        bindings.append((module_id, kind, name))
-                        storage.append((tensor.data_ptr(), tensor.device, tensor.dtype, tensor.shape, tensor.stride()))
-            layers.append((module_id, module, type(module), module.training, tuple(children)))
-        return tuple(storage), tuple(layers), tuple(bindings)
-
-    def _settings_signature(self):
-        return tuple((module.__dict__, name, _setting_value(module.__dict__[name]))
-                     for module in self.model.modules() for name in sorted(module.__dict__.keys() & _LAYER_SETTINGS))
-
     def _check_ready(self):
         if self._closed:
             raise RuntimeError("replay target is closed")
@@ -473,15 +494,7 @@ class CudaGraphTarget(TargetModel):
             raise ValueError("use the CUDA stream that prepared the replay target")
         if self.record_hidden or self.model.training or self.model.config._attn_implementation != "eager":
             raise ValueError("replay requires unchanged inference settings")
-        signature = self._signature()
-        if signature[0] != self._model_signature[0]:
-            raise ValueError("model tensor storage changed; prepare a new replay target")
-        if signature[1] != self._model_signature[1] or any(
-            not _same_setting(attributes.get(name), saved) for attributes, name, saved in self._layer_settings
-        ):
-            raise ValueError("model layer settings changed; prepare a new replay target")
-        if signature[2] != self._model_signature[2]:
-            raise ValueError("model tensor bindings changed; prepare a new replay target")
+        self._check_model()
 
     @property
     def context_limit(self):
@@ -747,9 +760,7 @@ class CudaGraphTarget(TargetModel):
             self._workspace_dirty = False
             self._resident_cache = None
             self._resident_length = 0
-            self._model_tensors = ()
-            self._model_signature = ()
-            self._layer_settings = ()
+            self._release_model()
 
 
 class CapacityBuckets:

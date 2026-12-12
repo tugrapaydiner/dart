@@ -1,0 +1,166 @@
+import copy
+from contextlib import ExitStack, closing
+
+import pytest
+import torch
+
+from dart.models.cpu_graph import CpuGraphTarget
+from dart.models.target import TargetModel
+from dart.verification.state_checks import RoundCase, _cache_pairs, check_verifier_state
+from tests.conftest import build_tiny_target
+
+
+def check_cache(actual, expected):
+    assert actual.seq_len == expected.seq_len
+    for pair, wanted in zip(_cache_pairs(actual.cache), _cache_pairs(expected.cache), strict=True):
+        for tensor, reference in zip(pair, wanted):
+            torch.testing.assert_close(tensor, reference, atol=2e-6, rtol=2e-5)
+
+
+def test_cpu_graph_reuses_one_trace_for_interleaved_trees_and_blocks(monkeypatch):
+    base = build_tiny_target()
+    base.record_hidden = True
+    reference = TargetModel(copy.deepcopy(base.model), record_hidden=True)
+    with closing(CpuGraphTarget(base)) as target:
+        assert target.model is base.model and target.setup_ms >= 0
+        monkeypatch.setattr(torch.jit, "trace", lambda *a, **kw: pytest.fail("unexpected trace"))
+        calls, graph = [], target._graph
+
+        def observe(x, cos, sin, bias, past):
+            calls.append((x.size(1), past[0].size(-2)))
+            return graph(x, cos, sin, bias, past)
+
+        monkeypatch.setattr(target, "_graph", observe)
+        first, _ = target.prefill([5, 6, 7])
+        second, _ = target.prefill([12, 13])
+        first_ref, _ = reference.prefill([5, 6, 7])
+        second_ref, _ = reference.prefill([12, 13])
+        tree = ([8, 9], [21, 22, 11, 12], [-1, 0, -1, 2])
+        scores = target.forward_tree(first, *tree)
+        saved = scores.clone()
+        torch.testing.assert_close(scores, reference.forward_tree(first_ref, *tree))
+        torch.testing.assert_close(target.last_hidden_block, reference.last_hidden_block)
+        check_cache(first, first_ref)
+        target.gather_tree_tail(first, 5, [2, 3])
+        reference.gather_tree_tail(first_ref, 5, [2, 3])
+        for state, expected, tokens in ((second, second_ref, [7] * 16), (first, first_ref, [8]),
+                                        (second, second_ref, [10, 11])):
+            torch.testing.assert_close(target.forward_block(state, tokens), reference.forward_block(expected, tokens))
+            check_cache(state, expected)
+        assert calls == [(6, 3), (16, 2), (1, 7), (2, 18)]
+        assert torch.equal(scores, saved)
+        check_cache(first, first_ref)
+
+
+@pytest.mark.parametrize("parents,tokens", [
+    ([-1, -1, 1, 1, 3], [12, 8, 9, 11, 13]),
+    ([-1, 0, -1, 0], [12, 14, 15, 2]),
+    ([-1, -1, 1], [2, 3, 4]),
+])
+def test_cpu_graph_checks_rejected_rows_and_followup(parents, tokens):
+    base = build_tiny_target()
+    reference = copy.deepcopy(base.model)
+    with closing(CpuGraphTarget(base)) as target:
+        case = RoundCase("branch", [5, 6], 7, tokens, parents)
+        report = check_verifier_state(target, reference, case, inspect_tree=True, compute_entropy=False)
+        assert report.passed and report.tree_rows_checked == len(tokens) + 1
+
+
+def test_cpu_graph_context_and_physical_width(monkeypatch):
+    base = build_tiny_target()
+    base.model.config.max_position_embeddings = 8
+    with closing(CpuGraphTarget(base)) as target:
+        state, _ = target.prefill([5] * 6)
+        graph, calls = target._graph, []
+
+        def count(*args):
+            calls.append(True)
+            return graph(*args)
+
+        monkeypatch.setattr(target, "_graph", count)
+        target.forward_block(state, [7, 8])
+        assert len(calls) == 1 and state.seq_len == 8
+        target.crop(state, 6)
+        with pytest.raises(ValueError, match="context"):
+            target.forward_tree(state, [6], [8, 9], [-1, 0])
+        assert state.seq_len == 6 and not state._failed
+        scores = target.forward_tree(state, [6], [8, 9], [-1, -1])
+        assert len(calls) == 1  # Logical depth fits, packed storage needs a wider forward.
+        ref, _ = base.prefill([5] * 6)
+        torch.testing.assert_close(scores, base.forward_tree(ref, [6], [8, 9], [-1, -1]))
+        check_cache(state, ref)
+
+
+def test_cpu_graph_wide_blocks_and_custom_updates_use_eager(monkeypatch):
+    base = build_tiny_target()
+    with closing(CpuGraphTarget(base)) as target:
+        monkeypatch.setattr(target, "_graph", lambda *args: pytest.fail("unexpected replay"))
+        state, _ = target.prefill([5, 6])
+        ref, _ = base.prefill([5, 6])
+        torch.testing.assert_close(target.forward_block(state, [7] * 17), base.forward_block(ref, [7] * 17))
+        calls, update = [], state.cache.update
+
+        def observe(*args, **kwargs):
+            calls.append(True)
+            return update(*args, **kwargs)
+
+        monkeypatch.setattr(state.cache, "update", observe)
+        torch.testing.assert_close(target.forward_block(state, [8]), base.forward_block(ref, [8]))
+        assert len(calls) == len(base.model.model.layers)
+        check_cache(state, ref)
+
+
+@pytest.mark.parametrize("setting", ["training", "weight", "layer", "hook", "scaling", "autocast"])
+def test_cpu_graph_rejects_changes_before_cache_write(setting, monkeypatch):
+    base = build_tiny_target()
+    with closing(CpuGraphTarget(base)) as target:
+        state, _ = target.prefill([5, 6])
+        layer = base.model.model.layers[0]
+        with ExitStack() as stack:
+            if setting == "training":
+                layer.train()
+            elif setting == "weight":
+                with torch.no_grad():
+                    layer.self_attn.q_proj.weight.add_(1)
+            elif setting == "layer":
+                layer.mlp.up_proj = copy.deepcopy(layer.mlp.up_proj)
+            elif setting == "hook":
+                stack.enter_context(layer.register_forward_hook(lambda *args: pytest.fail("hook ran")))
+            elif setting == "scaling":
+                monkeypatch.setattr(layer.self_attn, "scaling", 10.0)
+            else:
+                stack.enter_context(torch.autocast("cpu"))
+            with pytest.raises(ValueError):
+                target.forward_block(state, [7])
+        assert state.seq_len == 2 and not state._failed
+
+
+def test_cpu_graph_failure_is_request_local_and_close_is_final(monkeypatch):
+    target = CpuGraphTarget(build_tiny_target())
+    state, _ = target.prefill([5, 6])
+    other, _ = target.prefill([8])
+
+    def fail(*args):
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as changes:
+        changes.setattr(target, "_graph", fail)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            target.forward_tree(state, [7], [8, 9], [-1, -1])
+    with pytest.raises(RuntimeError, match="invalid"):
+        target.forward_block(state, [7])
+    target.forward_block(other, [9])
+    target.close()
+    target.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        target.prefill([5])
+    with pytest.raises(RuntimeError, match="closed"):
+        target.forward_block(other, [8])
+    assert other.seq_len == 2
+
+
+def test_cpu_graph_requires_eager_attention():
+    base = build_tiny_target()
+    base.model.config._attn_implementation = "sdpa"
+    with pytest.raises(ValueError, match="eager"):
+        CpuGraphTarget(base)
