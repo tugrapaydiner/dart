@@ -26,6 +26,20 @@ def test_precomputed_drafter_checks_prefix_and_owns_its_tokens():
         drafter.propose([7, 8, 6], 4)
 
 
+@pytest.mark.parametrize("output, unrestricted, copy_only", [
+    ([], 0, 0),
+    ([2], 0, 0),
+    ([2, 2, 1, 2], 1, 1),
+    ([2, 3, 4, 5], 1, 3),
+    ([2, 1, 3, 4, 4, 1, 2], 2, 3),
+    ([1, 1, 1, 1, 2, 2, 3, 3], 3, 4),
+])
+def test_round_bounds_after_prefill(output, unrestricted, copy_only):
+    assert headroom._round_bounds([1], output, 2) == {
+        "unrestricted": unrestricted, "copy_only": copy_only,
+    }
+
+
 @pytest.mark.parametrize("perfect_ms", [4, 12])
 def test_draft_budget_uses_fastest_baseline_and_preserves_negative_room(perfect_ms):
     samples = [
@@ -72,6 +86,8 @@ def test_headroom_replays_full_matches_including_eos(device, early_eos, monkeypa
     if early_eos:
         assert report["budget"]["mean_proposal_rounds"] == 0
         assert report["budget"]["extra_draft_ms_per_round"] is None
+        assert all(row["round_lower_bounds"] == {"unrestricted": 0, "copy_only": 0}
+                   for row in report["per_prompt"])
     else:
         assert report["budget"]["mean_proposal_rounds"] > 0
 
@@ -100,6 +116,8 @@ def test_headroom_preflight_reuses_each_reference_and_perfect_run(monkeypatch):
     assert calls == {"reference": 10, "perfect": 8}
     assert len(report["timing"]["samples"]) == 16
     assert [row["mean_proposal_rounds"] for row in report["per_prompt"]] == [2, 2]
+    expected = headroom._round_bounds(prompts[0], continuation, config.draft_len)
+    assert [row["round_lower_bounds"] for row in report["per_prompt"]] == [expected, expected]
 
 
 @pytest.mark.parametrize("fault", ["rejected", "missing"])
@@ -155,6 +173,8 @@ def test_paired_control_command_times_each_lane_once(monkeypatch, tmp_path):
     fastest = min(controls, key=lambda name: combined["summary"][name]["mean_ms"])
     assert report["headroom"]["budget"]["fastest_baseline"] == fastest
     assert report["headroom"]["per_prompt"][0]["fastest_baseline"] == fastest
+    bounds = report["headroom"]["per_prompt"][0]["round_lower_bounds"]
+    assert 0 <= bounds["unrestricted"] <= bounds["copy_only"] <= 7
     assert "perfect_draft" not in report["timing"]["summary"]
     assert "perfect_draft" not in report["lanes"]
     assert "perfect_draft" in report["headroom"]["timing"]["summary"]

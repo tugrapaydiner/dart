@@ -67,6 +67,26 @@ def draft_budget(samples: list[dict], proposal_rounds: list[int], seed: int = 17
     }
 
 
+def _round_bounds(prompt: list[int], continuation: list[int], draft_len: int) -> dict[str, int]:
+    """Minimum verification rounds with perfect foresight at the configured draft length."""
+    remaining = max(0, len(continuation) - 1)  # Prefill produces the first token.
+    capacity = draft_len + 1
+    seen = set(map(int, prompt))
+    tokens = map(int, continuation)
+    if continuation:
+        seen.add(next(tokens))
+    rounds = slots = 0
+    for token in tokens:
+        if not slots:
+            rounds += 1
+            slots = capacity
+        slots -= 1
+        if token not in seen:
+            slots = 0  # Only the verifier can introduce a new ID, ending this round.
+            seen.add(token)
+    return {"unrestricted": (remaining + draft_len) // capacity, "copy_only": rounds}
+
+
 def measure_headroom(
     baselines: dict[str, Method], prompts: list[list[int]], target: TargetModel,
     config: DecodeConfig, warmup: int = 2, repeats: int = 10, seed: int = 17,
@@ -80,9 +100,11 @@ def measure_headroom(
     with ExitStack() as stack:
         engines = {}
         proposals = {}
+        bounds = {}
 
         def prepare(index, continuation):
             prompt = prompts[index]
+            bounds[index] = _round_bounds(prompt, continuation, config.draft_len)
             key = tuple(prompt)
             if key not in engines:
                 drafter = PrecomputedDrafter(prompt, continuation)
@@ -109,10 +131,12 @@ def measure_headroom(
         "scope": "offline perfect-draft diagnostic; not deployable performance",
         "excluded_cost": "precomputing correct continuations; replay lookup and verification remain timed",
         "budget_scope": "additional drafting time that could fit before losing to the fastest baseline, assuming perfect acceptance",
+        "round_bound_scope": "verification after prefill at draft_len, with copy_only limited to IDs in the prompt or earlier output",
         "draft_len": config.draft_len, "timing": timing,
         "budget": draft_budget(timing["samples"], rounds, seed),
         "per_prompt": [
-            {"prompt_index": index, **draft_budget([row for row in timing["samples"] if row["prompt_index"] == index], [count], seed)}
+            {"prompt_index": index, "round_lower_bounds": bounds[index],
+             **draft_budget([row for row in timing["samples"] if row["prompt_index"] == index], [count], seed)}
             for index, count in enumerate(rounds)
         ],
     }
