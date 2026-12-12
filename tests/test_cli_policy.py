@@ -52,7 +52,7 @@ def policy_model(tmp_path, monkeypatch):
         model = build_tiny_target().model
         model.config.eos_token_id = model.generation_config.eos_token_id = None
         model.set_attn_implementation(spec["attn_implementation"])
-        return TargetModel(model, tokenizer=Tokenizer(), device="cpu")
+        return TargetModel(model, tokenizer=Tokenizer(), device="cpu", native_rms_norm=spec.get("native_rms_norm", False))
 
     def build(config):
         engine = original_build(config)
@@ -72,6 +72,77 @@ def policy_model(tmp_path, monkeypatch):
     rows = [replace(row, text=row.text * 4, max_new_tokens=24) for row in records()]
     monkeypatch.setattr("dart.data.pilot.build_pilot", lambda seed: rows)
     return directory, built, outputs
+
+
+@pytest.mark.parametrize("command", ["check", "bench"])
+def test_model_execution_runs_cpu_graph_on_packed_trees(policy_model, tmp_path, monkeypatch, command):
+    from dart.models.cpu_graph import CpuGraphTarget
+
+    directory, built, outputs = policy_model
+    costs, out = tmp_path / "costs.json", tmp_path / "result.json"
+    costs.write_text(json.dumps({"block_costs": {"1": 5}, "tree_costs": {"4": 1}}))
+    prepare = CpuGraphTarget._prepare
+    widths = []
+
+    def observe(target):
+        graph = prepare(target)
+
+        def run(x, *args):
+            widths.append(x.size(1))
+            return graph(x, *args)
+
+        return run
+
+    monkeypatch.setattr(CpuGraphTarget, "_prepare", observe)
+    flags = ["--reference-scores"] if command == "check" else ["--compare-policies", "--warmup", "1", "--repeats", "2"]
+    assert cli.main([command, "--model", str(directory), "--execution", "cpu_graph", "--lookup-costs", str(costs),
+                     "--out", str(out), *flags]) == 0
+    report = json.loads(out.read_text())
+    engine, = built
+    assert engine.target._graph is None and engine._closed
+    assert report["preset"]["target"]["execution"] == "cpu_graph"
+    assert report["cpu_graph"]["setup_ms"] == engine.target.setup_ms > 0
+    assert 4 in widths and max(widths) <= 16
+    assert all(len(output.token_ids) == 24 for output in outputs)
+    if command == "check":
+        assert report["summary"]["reference_scores"]["prompts"] == len(outputs) == 2
+    else:
+        partial = json.loads(out.with_suffix(".timing.json").read_text())
+        assert partial["cpu_graph"] == report["cpu_graph"]
+        assert partial["timing"] == report["timing"]
+        assert {"fixed8", "tree8", "time4"} <= set(report["baseline_methods"])
+        work = report["profile"]["summary"]["dart"]
+        assert work["verify_input_positions"] > work["verify_target_calls"] > 0
+
+
+@pytest.mark.parametrize("execution", ["eager", "cpu_graph"])
+def test_model_execution_matches_attention_for_norm_control(policy_model, tmp_path, execution):
+    directory, built, _ = policy_model
+    out = tmp_path / "norm.json"
+    assert cli.main(["check", "--model", str(directory), "--execution", execution, "--native-rms-norm",
+                     "--norm-control", "--out", str(out)]) == 0
+    report = json.loads(out.read_text())
+    primary, control = built
+    assert report["target"]["attention"] == report["norm_control_target"]["attention"] == "eager"
+    assert primary._closed and control._closed and report["summary"]["exact_match_rate"] == 1
+    if execution == "cpu_graph":
+        assert report["cpu_graph"] == {"setup_ms": primary.target.setup_ms, "norm_control_setup_ms": control.target.setup_ms}
+        assert primary.target._graph is control.target._graph is None
+    else:
+        assert "cpu_graph" not in report
+
+
+@pytest.mark.parametrize("command", ["check", "bench"])
+def test_model_execution_rejects_cuda_before_loading(policy_model, capsys, command):
+    directory, built, _ = policy_model
+    with pytest.raises(SystemExit) as error:
+        cli.main([command, "--model", str(directory), "--execution", "cpu_graph", "--device", "cuda"])
+    assert error.value.code == 2 and "device=cpu" in capsys.readouterr().err and not built
+
+
+def test_model_execution_rejects_unknown_preset_before_path_lookup(tmp_path):
+    with pytest.raises(ValueError, match="execution"):
+        supra_config(tmp_path, execution="other")
 
 
 def test_block_outcome_prices_feed_the_check_command(policy_model, tmp_path):

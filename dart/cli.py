@@ -33,7 +33,9 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("--reference-scores", action="store_true",
                        help="check full and cached HF scores before each decode; requires --model")
     check.add_argument("--execution", choices=("eager", "static", "cpu_graph"),
-                       help="synthetic CPU backend; defaults to eager, or the saved backend with --replay")
+                       help="select a backend with eager attention. Static requires --synthetic. Replay uses the saved backend by default")
+    bench.add_argument("--execution", choices=("eager", "cpu_graph"),
+                       help="compare policies on the selected backend with eager attention")
     check.add_argument("--reduce", type=int, nargs="?", const=32, metavar="N",
                        help="shrink a state failure with 2-32 checks (default: 32); requires --synthetic --state")
     for command in (check, bench, calibrate, demo):
@@ -162,7 +164,8 @@ def _run(args) -> int:
     if args.command == "bench" and timing_output.exists():
         raise FileExistsError(f"timing output already exists: {timing_output}")
     costs = _read_lookup_costs(args.lookup_costs) if args.lookup_costs is not None else None
-    config = supra_config(args.model, args.device, native_rms_norm=args.native_rms_norm, policy=policy, lookup_costs=costs)
+    config = supra_config(args.model, args.device, native_rms_norm=args.native_rms_norm, policy=policy,
+                          lookup_costs=costs, execution=args.execution)
 
     def progress(done, total):
         if done % 8 == 0 or done == total:
@@ -186,6 +189,11 @@ def _run(args) -> int:
                 **{name: version(name) for name in ("torch", "transformers", "numpy", "PyYAML", "safetensors")},
             },
         }
+        if args.execution == "cpu_graph":
+            metadata["cpu_graph"] = {"setup_ms": engine.target.setup_ms}
+            if control is not None:
+                metadata["cpu_graph"]["norm_control_setup_ms"] = control.target.setup_ms
+            print(f"Prepared cpu_graph in {engine.target.setup_ms:.2f} ms.", file=sys.stderr)
         if args.command == "check":
             report = evaluate_corpus(engine, records, engine.default_decode_config, progress=progress,
                                      reference_target=control.target if control is not None else None,
@@ -276,8 +284,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--lookup-costs requires --model")
         if args.command == "check" and args.synthetic and args.reference_scores:
             raise ValueError("--reference-scores requires --model")
-        if args.command == "check" and args.execution is not None and not args.synthetic:
-            raise ValueError("--execution requires --synthetic")
+        if args.command == "check" and args.execution == "static" and not args.synthetic:
+            raise ValueError("--execution static requires --synthetic")
         if args.command == "check" and args.state and not args.synthetic:
             raise ValueError("--state requires --synthetic")
         if args.command == "check" and args.no_entropy and not args.state:

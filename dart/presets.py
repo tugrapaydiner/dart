@@ -12,10 +12,14 @@ def local_model_path(model_path: str | Path) -> Path:
 
 
 def supra_config(model_path: str | Path, device: str = "cpu", *, native_rms_norm: bool = False,
-                 policy: str = "fixed", lookup_costs: dict | None = None) -> dict:
-    """Build a local Supra-50M preset. Priced lookup uses eager attention and supplied row costs."""
+                 policy: str = "fixed", lookup_costs: dict | None = None, execution: str | None = None) -> dict:
+    """Build a local Supra-50M preset. Explicit backends and priced lookup use eager attention."""
     if not isinstance(device, str) or not re.fullmatch(r"cpu|cuda(?::(?:0|[1-9][0-9]*))?", device):
         raise ValueError("Supra presets support cpu or cuda")
+    if execution not in (None, "eager", "cpu_graph"):
+        raise ValueError("execution must be eager or cpu_graph")
+    if execution == "cpu_graph" and device != "cpu":
+        raise ValueError("CPU graph requires device=cpu")
     if type(native_rms_norm) is not bool:
         raise ValueError("native_rms_norm must be a boolean")
     if policy not in ("fixed", "time", "cost_table", "adaptive_lookup"):
@@ -29,13 +33,15 @@ def supra_config(model_path: str | Path, device: str = "cpu", *, native_rms_norm
         "verifier": "block",
         "target": {
             "model": str(directory), "device": device, "precision": "fp32",
-            "attn_implementation": "sdpa" if device == "cpu" else "eager",
+            "attn_implementation": "sdpa" if device == "cpu" and execution is None else "eager",
             "local_files_only": True, "trust_remote_code": False, "record_hidden": False,
             **({"native_rms_norm": True} if native_rms_norm else {}),
         },
         "lanes": {"ngram": {"max_ngram": 4, "min_ngram": 1}},
         "decode": {"max_new_tokens": 32, "draft_len": 4},
     }
+    if execution == "cpu_graph":
+        config["target"]["execution"] = execution
     if policy == "adaptive_lookup":
         from dart.drafters.adaptive_lookup import lookup_cost_tables
 

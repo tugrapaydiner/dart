@@ -206,11 +206,10 @@ def test_static_execution_cannot_be_combined_with_a_custom_adapter(monkeypatch):
         synthetic.run_synthetic_check(execution='static', adapter_factory=lambda target: {})
 
 
-@pytest.mark.parametrize('execution', ['static', 'eager'])
-def test_execution_option_is_only_for_synthetic_checks(execution, monkeypatch):
+def test_static_execution_is_only_for_synthetic_checks(monkeypatch):
     monkeypatch.setattr(cli, '_run', lambda *a: pytest.fail('loaded a local model'))
     with pytest.raises(SystemExit) as error:
-        cli.main(['check', '--model', 'unused', '--execution', execution])
+        cli.main(['check', '--model', 'unused', '--execution', 'static'])
     assert error.value.code == 2
 
 

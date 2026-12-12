@@ -324,11 +324,8 @@ def run(args) -> int:
     if output.exists():
         raise FileExistsError(f"output already exists: {output}")
     text = Path(args.prompt_file).read_bytes().decode("utf-8-sig")
-    config = supra_config(args.model, args.device, native_rms_norm=args.native_rms_norm)
-    config["target"]["attn_implementation"] = "eager"  # Match the priced lookup preset.
     execution = getattr(args, "execution", "eager")
-    if execution != "eager":
-        config["target"]["execution"] = execution
+    config = supra_config(args.model, args.device, native_rms_norm=args.native_rms_norm, execution=execution)
     with build_engine(config) as engine:
         if execution == "cpu_graph":
             print(f"Prepared cpu_graph in {engine.target.setup_ms:.2f} ms.")
