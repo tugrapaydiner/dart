@@ -355,6 +355,25 @@ def test_measured_fork_depth_counts_shared_nodes_and_clips_at_eos():
     assert drafter.propose_tree(history, 4, eos_token_ids={11}) == DraftTree.chain([])
 
 
+@pytest.mark.parametrize("cap, depth", [(3, 2), (5, 3), (6, 4)])
+def test_lookup_packs_only_the_chosen_tree(monkeypatch, cap, depth):
+    history = [2, 6, 11, 12, 13, 2, 6, 10, 14, 15, 2]
+    forks = [DraftTree.from_branches([[6, 10, 14, 15][:i], [6, 11, 12][:i]]) for i in (2, 3, 4)]
+    layouts = [{"parents": tree.parent, "cost": 1 / len(tree)} for tree in forks]
+    drafter = AdaptiveLookupDrafter({1: 2}, tree_layouts=layouts, eos_token_ids={13})
+    packed = []
+    validate = DraftTree.__post_init__
+
+    def record(tree):
+        validate(tree)
+        packed.append(tree)
+
+    monkeypatch.setattr(DraftTree, "__post_init__", record)
+    choice = drafter.propose_tree(history, 4, max_nodes=cap)
+    assert choice == forks[depth - 2]
+    assert packed == [choice]
+
+
 def test_measured_fork_depth_requires_an_exact_price():
     history = [2, 8, 11, 12, 13, 2, 6, 10, 14, 15, 2]
     fan = {"parents": [-1] * 4, "cost": 0.1}

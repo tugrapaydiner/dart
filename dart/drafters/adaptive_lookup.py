@@ -390,33 +390,37 @@ class AdaptiveLookupDrafter:
     def observe(self, result) -> None:
         pass  # The next committed prefix supplies all feedback.
 
-    def _branch_cost(self, nodes, paths):
-        rows = nodes + 1
-        fallback = self._tree.get(rows)
-        layouts = self._layouts.get(rows)
+    def _fork_cost(self, nodes, first, shared, fallback=None):
+        layouts = self._layouts.get(nodes + 1)
         if layouts is None:
             return fallback
-        parents = tuple(DraftTree.from_branches(paths).parent) if paths else (-1,) * nodes
+        # Pack the first path, then attach the second at the last shared node.
+        parents = (*range(-1, first - 1), shared - 1, *range(first, nodes - 1))
         return layouts.get(parents, fallback)
 
     def _priced_shapes(self, history, max_tokens, max_nodes, allow_tree):
         for name, depth, nodes, paths in history.offer_shapes(max_tokens, self._copy_widths):
-            if name == "pair" and nodes > depth and allow_tree and self._layouts:
-                for limit in range(1, depth):
-                    clipped = tuple(path[:limit] for path in paths)
-                    tree = DraftTree.from_branches(clipped)
-                    if len(tree) > max_nodes:
-                        break  # Deeper prefixes can only add nodes.
-                    if len(tree) == limit:
-                        continue  # The branches still share a single path.
-                    layouts = self._layouts.get(len(tree) + 1)
-                    cost = layouts.get(tuple(tree.parent)) if layouts else None
-                    if cost is not None:
-                        yield name, limit, len(tree), clipped, cost
-            if nodes > max_nodes or (nodes != depth and not allow_tree):
+            if nodes == depth:
+                cost = self._block.get(nodes + 1)
+            elif not allow_tree:
                 continue
-            cost = self._block.get(nodes + 1) if nodes == depth else self._branch_cost(nodes, paths)
-            if cost is not None:
+            elif name == "pair" and self._layouts:
+                left, right = map(len, paths)
+                shared = left + right - nodes
+                for limit in range(shared + 1, depth):
+                    first = min(left, limit)
+                    size = first + min(right, limit) - shared
+                    if size > max_nodes:
+                        break  # Deeper prefixes can only add nodes.
+                    cost = self._fork_cost(size, first, shared)
+                    if cost is not None:
+                        yield name, limit, size, tuple(path[:limit] for path in paths), cost
+                cost = self._fork_cost(nodes, left, shared, self._tree.get(nodes + 1))
+            else:
+                cost = self._tree.get(nodes + 1)
+                if not paths and nodes + 1 in self._layouts:
+                    cost = self._layouts[nodes + 1].get((-1,) * nodes, cost)
+            if nodes <= max_nodes and cost is not None:
                 yield name, depth, nodes, paths, cost
 
     def _choose(self, committed, max_tokens, max_nodes, eos, allow_tree):
