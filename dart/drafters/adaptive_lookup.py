@@ -75,6 +75,15 @@ def lookup_tree_template(parents: Sequence[int]) -> DraftTree:
     return tree
 
 
+def _pair_layout(parents):
+    starts = [i for i, parent in enumerate(parents) if parent != i - 1]
+    if len(starts) != 1:
+        return False
+    first = starts[0]  # The second path starts after the first is packed.
+    shared = parents[first] + 1
+    return first <= _PAIR_DEPTH and shared + len(parents) - first <= _PAIR_DEPTH
+
+
 def _layout_prices(entries):
     if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes, bytearray)):
         raise ValueError("tree_layouts must be a sequence of layout prices")
@@ -222,9 +231,11 @@ class _History:
         return best, branches
 
     def _copy_offers(self):
+        if not self.copy_depth and not self.track_pairs:
+            return (1, False), {}  # A repeat rules out root offers.
         length, branches = self._continuations()
         context = (min(length, 2), len(branches) == 2)
-        if not branches or not (self.copy_depth or self.track_pairs):
+        if not branches:
             return context, {}
         paths = []
         for branch in branches:
@@ -382,7 +393,10 @@ class AdaptiveLookupDrafter:
         self._root_widths = {f"roots{width}": width for width in sorted(root_widths)}
         self._min_tree_rows = min(self._tree.keys() | self._layouts.keys(), default=17)
         collapsed = any(width <= _PAIR_DEPTH for width in self._copy_widths)  # A pair can share a single path.
-        self._track_pairs = collapsed or self._min_tree_rows <= 1 + 2 * _PAIR_DEPTH
+        self._track_pairs = (
+            collapsed or any(rows <= 1 + 2 * _PAIR_DEPTH for rows in self._tree)
+            or any(_pair_layout(parents) for layouts in self._layouts.values() for parents in layouts)
+        )
         if type(max_history) is not int or not 1 <= max_history <= 1024:
             raise ValueError("max_history must be an integer from 1 to 1024")
         self._max_history = max_history

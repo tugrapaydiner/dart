@@ -479,6 +479,42 @@ def test_pair_feedback_requires_a_reachable_price(depth, tree_rows, track):
     assert any(name == "pair" for _, name, _ in history.survival) == track
 
 
+@pytest.mark.parametrize("width", [3, 8, 15])
+def test_root_only_prices_skip_suffix_search(monkeypatch, width):
+    def unexpected_search(self):
+        pytest.fail("searched for an unpriced continuation")
+
+    monkeypatch.setattr(_History, "_continuations", unexpected_search)
+    prices = ({"tree_costs": {16: 0.1}} if width == 15 else
+              {"tree_layouts": [{"parents": [-1] * width, "cost": 0.1}]})
+    drafter = AdaptiveLookupDrafter({1: 1}, **prices)
+    drafter.after_prefill()
+    tokens = [*range(1, 17), 2, 3, 2, 3, 2, 3]
+    assert not drafter.propose_tree(tokens, 8).tokens
+    roots = [3, 2, *range(17, 4, -1)]
+    assert drafter.propose_tree([*tokens, 17], 8) == DraftTree(roots[:width], [-1] * width)
+    assert not drafter.propose_tree([*tokens, 17, 2], 8).tokens
+    history = drafter._request.history
+    assert history.root_trials == 17
+    assert history.root_hits[1] == 1
+    assert not history.pending
+
+
+@pytest.mark.parametrize("parents, track", [
+    ([-1, -1], True), ([-1, 0, 1, 2, 2], True), ([-1, 0, 1, 0, 3, 4], True),
+    ([-1, -1, -1], False), ([-1, -1, 0, 1], False),
+    ([-1, 0, 1, 2, 3, -1], False), ([-1, 0, 0, 2, 3, 4], False),
+])
+def test_fork_layout_feedback_requires_two_packable_paths(parents, track):
+    layout = {"parents": parents, "cost": 0.1}
+    drafter = AdaptiveLookupDrafter({1: 1, 9: 0.5}, tree_layouts=[layout])
+    drafter.after_prefill()
+    drafter.propose_tree([1, 2, 3, 4, 5, 1, 6, 7, 8, 9, 1], 8)
+    history = drafter._request.history
+    assert ("pair" in history.copies) == track
+    assert "copy" in history.copies
+
+
 def test_unpriced_pair_keeps_the_first_usable_copy():
     drafter = AdaptiveLookupDrafter({1: 2, 9: 1}, eos_token_ids={0})
     path = list(range(2, 10))
