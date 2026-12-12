@@ -237,6 +237,31 @@ def test_fan_feedback_matches_explicit_offers_at_each_width():
     assert list(hits.values()) == [2, 4, 8, 15]
 
 
+@pytest.mark.parametrize("prices", [
+    {"tree_costs": {3: 1.7}},
+    {"tree_layouts": [{"parents": [-1, -1], "outcomes": {0: 1.8, 1: 1.6}}]},
+])
+def test_new_token_run_reprices_roots_after_a_separator(prices):
+    drafter = AdaptiveLookupDrafter({1: 1}, **prices)
+    prefix = [1, 1, 2, 1, 3, 1, 4, 1, 5, 1, 6]
+    drafter.after_prefill()
+    try:
+        assert drafter.propose_tree(prefix, 1) == DraftTree([1, 6], [-1, -1])
+        assert drafter.propose_tree(prefix + [7], 1) == DraftTree.chain([])
+        learned = prefix + [7, 1, 8, 9]  # The last run returned to a ranked root.
+        assert drafter.propose_tree(learned, 1) == DraftTree([1, 9], [-1, -1])
+        assert drafter.propose_tree(prefix + [7], 1) == DraftTree.chain([])
+    finally:
+        drafter.finish_request()
+
+
+def test_new_token_run_counts_a_filtered_stop_as_a_miss():
+    history = _History(frozenset({0}))
+    for token in [0, 0, 1, 1, 2, 1, 3, 1, 4, 1, 5, 6, 0, 7, 8]:
+        history.append(token)
+    assert history.expected_advance("roots2", 1) == 1.25
+
+
 def test_first_occurrence_skips_suffix_search_after_feedback(monkeypatch):
     searches = []
     scan = _History._continuations

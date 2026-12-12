@@ -145,6 +145,9 @@ class _History:
         self.roots: list[int] = []
         self.root_hits = [0] * _MAX_ROOTS
         self.root_trials = 0
+        self._new_run = 0
+        self._run_hits = 0
+        self._run_trials = 0
         self.survival = defaultdict(lambda: [0, 0])
         self._copy_survival: list[float] = []
         self.pending = []
@@ -284,9 +287,12 @@ class _History:
             try:
                 rank = self.roots.index(token)  # Use the ranking that made the offer.
             except ValueError:
-                pass
+                rank = -1
             else:
                 self.root_hits[rank] += 1
+            if self._new_run >= 2:
+                self._run_trials += 1
+                self._run_hits += rank >= 0
         pending = []
         for context, name, depth, paths in self.pending:
             hit = False
@@ -308,8 +314,10 @@ class _History:
             self._rank_root(token, len(positions))
         self.tokens.append(token)
         if len(positions) == 1:  # No earlier suffix ends in this token.
+            self._new_run += 1
             self.context, self.copies = (0, False), {}
         else:
+            self._new_run = 0
             self.context, self.copies = self._copy_offers()
             pending.extend((self.context, name, 1, paths) for name, paths in self.copies.items())
         self.pending = pending
@@ -319,7 +327,11 @@ class _History:
             hits = sum(self.root_hits[:self.root_widths[name]])
             trials = self.root_trials + 1
             prior = (hits + 0.5) / trials
-            return ((hits + prior) / trials,)
+            chance = (hits + prior) / trials
+            if self._new_run >= 2:
+                limit = (self._run_hits + 0.5) / (self._run_trials + 1)  # A hit on any ranked root.
+                chance = min(chance, limit)
+            return (chance,)
         curve = self._copy_survival if name == "copy" else []
         survival = curve[-1] if curve else 1.0
         for step in range(len(curve) + 1, depth + 1):
