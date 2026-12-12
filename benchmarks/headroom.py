@@ -4,10 +4,12 @@ from bisect import bisect_left
 from collections import Counter, defaultdict
 from contextlib import ExitStack
 from dataclasses import replace
+from math import inf, isfinite
 
 import numpy as np
 
 from benchmarks.timing import Method, measure_methods
+from dart.drafters.adaptive_lookup import AdaptiveLookupDrafter, _History
 from dart.models.target import TargetModel
 from dart.runtime.engine import DartEngine
 from dart.runtime.types import DecodeConfig
@@ -145,6 +147,86 @@ def _round_bounds(prompt: list[int], continuation: list[int], draft_len: int) ->
             slots = 0  # Only the verifier can introduce a new ID, ending this round.
             seen.add(token)
     return {"unrestricted": (remaining + draft_len) // capacity, "copy_only": rounds}
+
+
+def _lookup_offers(drafter, history, output, start, depth, nodes):
+    greedy = drafter._block[1]
+    yield (greedy, 1), start + 1, greedy, False
+    if depth <= 0:
+        return
+    for name, length, size, paths, price in drafter._priced_shapes(history, depth, nodes, True):
+        rank = (history.cost_per_token(name, length, price), size + 1)
+        if paths:
+            matched = 0
+            for path in paths:
+                for index, token in enumerate(path, 1):
+                    if token != output[start + index - 1]:
+                        break
+                    matched = max(matched, index)
+        else:
+            matched = int(output[start] in history.roots[:size])
+        cost = price[matched] if isinstance(price, tuple) else price
+        yield rank, start + matched + 1, cost, size > length
+
+
+def lookup_headroom(
+    drafter: AdaptiveLookupDrafter, prompt: list[int], continuation: list[int], config: DecodeConfig,
+    *, eos_token_ids=None,
+) -> dict:
+    """Replay priced lookup against a complete reference, outside generation.
+
+    Compare the policy with independent minima for verification cost and calls.
+    Both minima use hindsight and exclude prefill and drafting. Costs use the
+    supplied table's units. A total outside the float range is reported as null.
+    """
+    config.validate()
+    eos = drafter._eos if eos_token_ids is None else frozenset(map(int, eos_token_ids))
+    n = len(continuation)
+    complete = n == config.max_new_tokens or (0 < n < config.max_new_tokens and continuation[-1] in eos)
+    if not prompt or not complete or eos.intersection(continuation[:-1]) or config.mode != "exact":
+        raise ValueError("lookup headroom requires a prompt and a complete exact reference")
+
+    limit = min(15, config.max_tree_nodes)
+    if config.allowed_lanes is not None and drafter.name not in config.allowed_lanes:
+        limit = 0
+    history = _History(eos, drafter._copy_depth, drafter._root_widths, track_pairs=drafter._track_pairs)
+    if len(prompt) < drafter._max_history:
+        for token in prompt:
+            history.append(token)
+
+    first = min(1, n)  # Prefill supplies the first output.
+    linear = [(inf, n)] * (n + 1)
+    trees = linear.copy()
+    linear[first] = trees[first] = (0.0, 0)
+    position, total, rounds, proposed = first, 0.0, 0, 0
+    for start in range(first, n):
+        depth = min(limit, config.draft_len, config.max_new_tokens - start - 1)
+        if len(prompt) + start <= drafter._max_history:
+            history.append(continuation[start - 1])
+        else:
+            depth = 0
+
+        # At the same output offset all paths have the same confirmed history.
+        offers = list(_lookup_offers(drafter, history, continuation, start, depth, limit))
+        for _, end, cost, branched in offers:
+            for bounds in (trees,) if branched else (linear, trees):
+                price, calls = bounds[start]
+                old_price, old_calls = bounds[end]
+                bounds[end] = min(old_price, price + cost), min(old_calls, calls + 1)
+        if position == start:
+            (_, rows), position, charge, _ = min(offers, key=lambda offer: offer[0])
+            total += charge
+            rounds += 1
+            proposed += rows - 1
+
+    def minimum(bounds):
+        price, calls = bounds[n]
+        return {"min_cost": price if isfinite(price) else None, "min_rounds": calls}
+
+    return {
+        "policy": {"cost": total if isfinite(total) else None, "rounds": rounds, "draft_tokens_proposed": proposed},
+        "linear": minimum(linear), "with_trees": minimum(trees),
+    }
 
 
 def measure_headroom(

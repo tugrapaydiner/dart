@@ -9,6 +9,7 @@ import torch
 
 from benchmarks import headroom, run_bench
 from benchmarks.headroom import PrecomputedDrafter, draft_budget, measure_headroom
+from dart.drafters.adaptive_lookup import AdaptiveLookupDrafter
 from dart.models.target import TargetModel
 from dart.runtime.engine import DartEngine
 from dart.runtime.types import DecodeConfig
@@ -38,6 +39,78 @@ def test_round_bounds_after_prefill(output, unrestricted, copy_only):
     assert headroom._round_bounds([1], output, 2) == {
         "unrestricted": unrestricted, "copy_only": copy_only,
     }
+
+
+@pytest.mark.parametrize("price, minimum", [(8, 8), (10, 10), (12, 10)])
+def test_lookup_headroom_separates_rounds_and_cost(price, minimum):
+    drafter = AdaptiveLookupDrafter({1: 5}, {5: price})
+    config = DecodeConfig(max_new_tokens=3, draft_len=1)
+    result = headroom.lookup_headroom(drafter, [1, 2, 3], [4, 1, 9], config)
+    assert result["policy"] == {"cost": 10, "rounds": 2, "draft_tokens_proposed": 0}
+    assert result["linear"] == {"min_cost": 10, "min_rounds": 2}
+    assert result["with_trees"] == {"min_cost": minimum, "min_rounds": 1}
+
+
+def test_lookup_headroom_prices_the_whole_path_at_actual_depth():
+    drafter = AdaptiveLookupDrafter({1: 5, 2: 4}, block_outcomes={3: {0: 20, 1: 15, 2: 8}})
+    config = DecodeConfig(max_new_tokens=4, draft_len=2)
+    result = headroom.lookup_headroom(drafter, [1, 2, 3], [1, 2, 3, 4], config)
+    assert result["policy"] == {"cost": 9, "rounds": 2, "draft_tokens_proposed": 1}
+    assert result["linear"] == result["with_trees"] == {"min_cost": 8, "min_rounds": 1}
+
+
+def test_lookup_headroom_prices_shared_paths_and_keeps_request_history():
+    layout = {"parents": [-1, 0, 0], "outcomes": {0: 6, 1: 3, 2: 1}}
+    drafter = AdaptiveLookupDrafter({1: 5}, {4: 0.1}, tree_layouts=[layout])
+    prompt = [2, 6, 11, 12, 13, 2, 6, 10, 14, 15]
+    config = DecodeConfig(max_new_tokens=8, draft_len=4, max_tree_nodes=3)
+    drafter.after_prefill()
+    try:
+        drafter.propose_tree([7, 8], 1)
+        history = drafter._request.history
+        result = headroom.lookup_headroom(drafter, prompt, [2, 6, 11, 0], config, eos_token_ids={0})
+        assert result["with_trees"] == {"min_cost": 1, "min_rounds": 1}
+        assert result["linear"] == {"min_cost": 15, "min_rounds": 3}
+        assert drafter._request.history is history and history.tokens == [7, 8]
+    finally:
+        drafter.finish_request()
+
+
+@pytest.mark.parametrize("restriction", ["nodes", "depth", "lane", "history", "eos"])
+def test_lookup_headroom_honors_runtime_limits(restriction):
+    drafter = AdaptiveLookupDrafter({1: 5}, {5: 1}, max_history=3 if restriction == "history" else 1024)
+    config = DecodeConfig(max_new_tokens=3, draft_len=0 if restriction == "depth" else 1,
+                          max_tree_nodes=3 if restriction == "nodes" else 4,
+                          allowed_lanes=[] if restriction == "lane" else None)
+    eos = {1} if restriction == "eos" else set()
+    output = [4, 1] if eos else [4, 1, 9]
+    result = headroom.lookup_headroom(drafter, [1, 2, 3], output, config, eos_token_ids=eos)
+    calls = len(output) - 1
+    assert result["policy"] == {"cost": 5 * calls, "rounds": calls, "draft_tokens_proposed": 0}
+    assert result["linear"] == result["with_trees"] == {"min_cost": 5 * calls, "min_rounds": calls}
+
+
+@pytest.mark.parametrize("tokens", [[], [0]])
+def test_lookup_headroom_excludes_prefill(tokens):
+    config = DecodeConfig(max_new_tokens=6 if tokens else 0)
+    result = headroom.lookup_headroom(AdaptiveLookupDrafter({1: 1}), [1], tokens, config, eos_token_ids={0})
+    assert result["policy"] == {"cost": 0, "rounds": 0, "draft_tokens_proposed": 0}
+    assert result["linear"] == result["with_trees"] == {"min_cost": 0, "min_rounds": 0}
+
+
+def test_lookup_headroom_keeps_rounds_when_the_total_overflows():
+    drafter = AdaptiveLookupDrafter({1: sys.float_info.max})
+    result = headroom.lookup_headroom(drafter, [1], [2, 3, 4], DecodeConfig(max_new_tokens=3))
+    assert result["policy"]["cost"] is None
+    assert result["with_trees"] == {"min_cost": None, "min_rounds": 2}
+    json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize("tokens", [[5], [5, 0, 6], [5, 6, 7, 8]])
+def test_lookup_headroom_requires_a_complete_reference(tokens):
+    with pytest.raises(ValueError, match="reference"):
+        headroom.lookup_headroom(AdaptiveLookupDrafter({1: 1}), [1], tokens, DecodeConfig(max_new_tokens=3),
+                                 eos_token_ids={0})
 
 
 @pytest.mark.parametrize("perfect_ms", [4, 12])

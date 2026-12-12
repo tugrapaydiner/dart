@@ -190,7 +190,15 @@ def test_lookup_costs_drive_checked_tree_requests(policy_model, tmp_path, monkey
     if command == "bench":
         assert {"fixed8", "tree8", "time4"} <= set(report["baseline_methods"])
         assert report["profile"]["summary"]["dart"]["verify_input_positions"] > 0
+        estimates = report["lookup_headroom"]["per_prompt"]
+        assert len(estimates) == len(checks["outputs"])
+        for estimate, row in zip(estimates, checks["outputs"], strict=True):
+            assert estimate["id"] == row["id"] and estimate["policy"]["rounds"] == row["rounds"]
+            assert estimate["policy"]["draft_tokens_proposed"] == row["draft_tokens_proposed"]
+            assert estimate["with_trees"]["min_rounds"] <= estimate["linear"]["min_rounds"]
+            assert estimate["with_trees"]["min_cost"] <= estimate["policy"]["cost"]
         partial = json.loads(out.with_suffix(".timing.json").read_text())
+        assert "lookup_headroom" not in partial
         assert partial["preset"] == report["preset"]
         assert all(s["output_hash"] == checks["outputs"][s["prompt_index"]]["output_hash"] for s in report["timing"]["samples"])
 

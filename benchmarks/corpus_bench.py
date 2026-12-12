@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 
 from benchmarks.corpus_eval import evaluate_corpus
-from benchmarks.headroom import BASELINES
+from benchmarks.headroom import BASELINES, lookup_headroom
 from benchmarks.hf_static import PersistentStaticControl
 from benchmarks.profiling import profile_methods
 from benchmarks.run_bench import (
@@ -15,6 +15,7 @@ from benchmarks.run_bench import (
 )
 from benchmarks.timing import measure_methods, summarize_samples
 from dart.data.corpus import Prompt, encode_prompt
+from dart.drafters.adaptive_lookup import AdaptiveLookupDrafter
 from dart.drafters.ngram import NGramDrafter
 from dart.runtime.engine import DartEngine
 from dart.runtime.scheduler import SchedulerConfig
@@ -231,8 +232,26 @@ def benchmark_corpus(
     for sample in [*timing["samples"], *profile_samples]:
         if sample["output_hash"] != checks["outputs"][sample["prompt_index"]]["output_hash"]:
             raise ValueError("reference output changed between correctness, timing and profiling")
+    headroom = None
+    if type(engine.drafter) is AdaptiveLookupDrafter and engine.verifier_name == "tree" and config.mode == "exact":
+        estimates = []
+        for prompt, row in zip(prompts, checks["outputs"], strict=True):
+            cfg = configs[tuple(prompt)]
+            max_block = getattr(target, "max_block_tokens", None)
+            if max_block is not None:
+                cfg = replace(cfg, draft_len=min(cfg.draft_len, max(0, max_block - 1)))
+            estimate = lookup_headroom(engine.drafter, prompt, row["token_ids"], cfg, eos_token_ids=target.eos_token_ids)
+            if any(estimate["policy"][field] != row[field] for field in ("rounds", "draft_tokens_proposed")):
+                raise ValueError(f"{row['id']}: lookup replay disagreed with verification work")
+            estimates.append({"id": row["id"], **estimate})
+        headroom = {
+            "scope": "estimated verification cost in lookup table units, excluding prefill and drafting",
+            "minima": "independent hindsight minima for cost and calls over linear or all priced offers, including greedy",
+            "per_prompt": estimates,
+        }
     return {
         "schema": "dart-corpus-benchmark-v1", "split": checks["split"],
+        **({"lookup_headroom": headroom} if headroom is not None else {}),
         "selected_corpus_hash": checks["selected_corpus_hash"], "seed": seed,
         "correctness": checks, "timing": timing, "profile": profile_report,
         "profiling_requested": profile,
