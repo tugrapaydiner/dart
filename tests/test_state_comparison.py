@@ -135,6 +135,79 @@ def test_one_fault_does_not_hide_the_next_candidate(models, monkeypatch, fault):
     assert results["good"].passed, results["good"].failures
 
 
+@pytest.mark.parametrize("fault,kind", [
+    ("id", "tree_prediction"), ("key", "tree_cache_values"), ("value", "tree_cache_values"),
+])
+def test_compact_sibling_fault_is_checked_before_gather(models, monkeypatch, fault, kind):
+    target, reference = models
+    case = make_case(reference, "branch")
+    good = copy.deepcopy(target)
+    target.capture_predictions = True
+    calls = []
+    forward = state_checks._reference_forward
+
+    def count(model, tokens):
+        calls.append(tuple(tokens))
+        return forward(model, tokens)
+
+    def predict(state, pending, tokens, parents):
+        logits = target.forward_tree(state, pending, tokens, parents)
+        ids = logits.argmax(-1).tolist()
+        if fault == "id":
+            ids[-1] = (ids[-1] + 1) % logits.size(-1)
+        else:
+            keys, values = state_checks._cache_pairs(state.cache)[0]
+            row = keys if fault == "key" else values
+            row[..., -1, 0] += 1
+        return ids
+
+    target.forward_tree_predictions = predict
+    monkeypatch.setattr(state_checks, "_reference_forward", count)
+    reports = compare_verifier_states({"bad": target, "good": good}, reference, case,
+                                      inspect_tree=True, compute_entropy=False)
+    bad = reports["bad"]
+    assert reports["good"].passed and bad.actual == bad.expected == reports["good"].actual
+    assert [(f.kind, f.index) for f in bad.failures] == [(kind, len(case.drafts))]
+    assert bad.tree_rows_checked == len(case.drafts) + 1
+    assert len(calls) == len(set(calls)) == len(case.drafts) + 2
+
+
+@pytest.mark.parametrize("inspect,entropy,capture", [(False, False, True), (True, True, True), (True, False, False)])
+def test_compact_sibling_checks_are_opt_in(models, inspect, entropy, capture):
+    target, reference = models
+    case = make_case(reference, "branch")
+    target.capture_predictions = capture
+    calls = []
+
+    def predict(*args):
+        calls.append(True)
+        return target.forward_tree(*args).argmax(-1).tolist()
+
+    target.forward_tree_predictions = predict
+    report = check_verifier_state(target, reference, case, inspect_tree=inspect, compute_entropy=entropy)
+    assert report.passed
+    assert len(calls) == int(capture and not entropy)
+
+
+def test_compact_sibling_inspection_skips_incomplete_reference_rows(models, monkeypatch):
+    target, reference = models
+    case = make_case(reference, "branch")
+    target.capture_predictions = True
+    forward = target.forward_tree
+    calls = []
+
+    def predict(*args):
+        calls.append(True)
+        return forward(*args).argmax(-1).tolist()
+
+    target.forward_tree_predictions = predict
+    monkeypatch.setattr(target, "forward_tree", lambda *args: forward(*args)[:-1])
+    report = check_verifier_state(target, reference, case, inspect_tree=True, compute_entropy=False)
+    assert [f.kind for f in report.failures] == ["tree_logits_shape"]
+    assert report.tree_rows_checked == 0 and report.actual == report.expected
+    assert len(calls) == 1  # Only the real round.
+
+
 @pytest.mark.parametrize("invalid", ["shared", "training", "reference_training", "eos", "context", "vocab"])
 def test_all_candidates_are_validated_before_any_forward(models, monkeypatch, invalid):
     target, reference = models

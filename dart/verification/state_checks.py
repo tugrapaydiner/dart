@@ -218,7 +218,7 @@ def _round_references(model, case, expected, accepted, record_hidden, inspect_tr
     return cache, hidden, (scores, next_cache), rows
 
 
-def _inspect_tree_rows(target, reference_model, case, *, atol, rtol, shared):
+def _inspect_tree_rows(target, reference_model, case, *, atol, rtol, shared, compact=False):
     paths = [(case.pending,)]
     for token, parent in zip(case.drafts, case.parents):
         paths.append((*paths[parent + 1], token))
@@ -226,12 +226,17 @@ def _inspect_tree_rows(target, reference_model, case, *, atol, rtol, shared):
     failures, checked = [], 0
     try:
         state, _ = target.prefill(list(case.prefix))
-        if case.drafts:
-            logits = target.forward_tree(state, [case.pending], list(case.drafts), list(case.parents))
+        if compact:
+            ids = target.forward_tree_predictions(state, [case.pending], list(case.drafts), list(case.parents))
+            if not isinstance(ids, (list, tuple)) or len(ids) != len(paths):
+                return [CheckFailure("tree_prediction_shape", detail="expected one ID per packed row")], 0
         else:
-            logits = target.forward_block(state, [case.pending])
-        if logits.shape != (len(paths), reference_model.config.vocab_size):
-            return [CheckFailure("tree_logits_shape", detail="packed logits shape differs")], 0
+            if case.drafts:
+                logits = target.forward_tree(state, [case.pending], list(case.drafts), list(case.parents))
+            else:
+                logits = target.forward_block(state, [case.pending])
+            if logits.shape != (len(paths), reference_model.config.vocab_size):
+                return [CheckFailure("tree_logits_shape", detail="packed logits shape differs")], 0
         if state.seq_len != packed_length:
             return [CheckFailure("tree_cache_length", detail=f"expected {packed_length}, got {state.seq_len}")], 0
         pairs = _cache_pairs(state.cache, read_only=True)
@@ -246,12 +251,16 @@ def _inspect_tree_rows(target, reference_model, case, *, atol, rtol, shared):
             del reference
         wanted, expected_pairs = shared[path]
         try:
-            actual = logits[row].to(wanted.device)
-            if actual.argmax().item() != wanted.argmax().item():
-                failures.append(CheckFailure("tree_token", row, "packed row argmax differs"))
-            failure = _score_failure(actual, wanted, "tree_logits", atol=atol, rtol=rtol, row=row)
-            if failure is not None:
-                failures.append(failure)
+            if compact:
+                if type(ids[row]) is not int or ids[row] != wanted.argmax().item():
+                    failures.append(CheckFailure("tree_prediction", row, "packed row ID differs"))
+            else:
+                actual = logits[row].to(wanted.device)
+                if actual.argmax().item() != wanted.argmax().item():
+                    failures.append(CheckFailure("tree_token", row, "packed row argmax differs"))
+                failure = _score_failure(actual, wanted, "tree_logits", atol=atol, rtol=rtol, row=row)
+                if failure is not None:
+                    failures.append(failure)
             if len(pairs) != len(expected_pairs):
                 failures.append(CheckFailure("tree_cache_layers", row, "cache layer counts differ"))
             for layer, (actual_pair, expected_pair) in enumerate(zip(pairs, expected_pairs)):
@@ -359,8 +368,8 @@ def check_verifier_state(
     Reference errors propagate; candidate exceptions are reported as failures.
     inspect_tree checks every packed row in a separate pass, including rejected
     branches, with at most 32 draft nodes. Matching full-prefix references are reused within this call.
-    Set compute_entropy=False to exercise entropy-free verification, including
-    compact predictions when the target and proposal support them.
+    With compute_entropy=False, inspection also checks compact predictions
+    and cache entries for each packed branch when the target supports them.
     """
     _validate_state_check(case, verifier, atol, rtol, inspect_tree, compute_entropy)
     expected, accepted = _round_expectation(target, reference_model, case, verifier)
@@ -427,6 +436,13 @@ def _check_round_state(target, reference_model, case, verifier, expected, accept
         failures, checked = _inspect_tree_rows(target, reference_model, case, atol=atol, rtol=rtol, shared=tree_rows)
     actual, length = None, None
     try:
+        if (tree_rows is not None and not compute_entropy and checked == len(case.drafts) + 1
+                and any(parent != i - 1 for i, parent in enumerate(case.parents))
+                and getattr(target, "capture_predictions", False)
+                and callable(getattr(target, "forward_tree_predictions", None))):
+            extra, _ = _inspect_tree_rows(target, reference_model, case, atol=atol, rtol=rtol,
+                                          shared=tree_rows, compact=True)
+            failures.extend(CheckFailure(f.kind, f.index, f"compact: {f.detail}") for f in extra)
         state, _ = target.prefill(list(case.prefix))
         if verifier == "tree":
             tree = DraftTree(list(case.drafts), list(case.parents))
