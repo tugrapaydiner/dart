@@ -143,6 +143,7 @@ class _History:
         self._tails: dict[tuple[int, ...], tuple[tuple[int, ...], ...]] = {}
         self._indexable = True
         self.roots: list[int] = []
+        self._repeated_roots = 0
         self.root_hits = [0] * _MAX_ROOTS
         self.root_trials = 0
         self._new_run = 0
@@ -158,11 +159,16 @@ class _History:
         roots = self.roots
         if token in self.eos or (len(roots) == _MAX_ROOTS and count < len(self.positions[roots[-1]])):
             return
-        if token in roots:
-            roots.remove(token)
-        index = 0
-        while index < len(roots) and len(self.positions[roots[index]]) > count:
-            index += 1
+        if count == 1:
+            index = self._repeated_roots  # New tokens lead the singletons.
+        else:
+            if count == 2:
+                self._repeated_roots = min(_MAX_ROOTS, self._repeated_roots + 1)
+            if token in roots:
+                roots.remove(token)
+            index = 0
+            while index < len(roots) and len(self.positions[roots[index]]) > count:
+                index += 1
         roots.insert(index, token)  # The most recent token wins a frequency tie.
         if len(roots) > _MAX_ROOTS:
             roots.pop()
@@ -282,13 +288,14 @@ class _History:
             token = _token_key(token)
             if type(token) is not int:
                 self._indexable = False
+        positions = self.positions[token]
         if not self.context[0] and self.roots:
             self.root_trials += 1
             try:
-                rank = self.roots.index(token)  # Use the ranking that made the offer.
+                rank = self.roots.index(token) if positions else -1
             except ValueError:
                 rank = -1
-            else:
+            if rank >= 0:
                 self.root_hits[rank] += 1
             if self._new_run >= 2:
                 self._run_trials += 1
@@ -308,7 +315,6 @@ class _History:
                 count[1] += 1
             if remaining:
                 pending.append((context, name, depth + 1, remaining))
-        positions = self.positions[token]
         positions.append(len(self.tokens))
         if self.root_widths:
             self._rank_root(token, len(positions))

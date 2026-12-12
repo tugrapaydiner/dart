@@ -262,6 +262,34 @@ def test_new_token_run_counts_a_filtered_stop_as_a_miss():
     assert history.expected_advance("roots2", 1) == 1.25
 
 
+def test_new_root_search_skips_unseen_tokens_but_counts_misses():
+    searches = []
+
+    class Roots(list):
+        def index(self, token):
+            searches.append(token)
+            return super().index(token)
+
+        def __contains__(self, token):
+            searches.append(token)
+            return super().__contains__(token)
+
+    history = _History(frozenset({0}))
+    for token in [5, 5, 4, 4, 0, 0, 2, 3]:
+        history.append(token)
+    history.roots = Roots(history.roots)
+    trials, runs = history.root_trials, history._run_trials
+    hits = history.root_hits.copy()
+    history.append(7)
+    assert not searches
+    assert history.roots == [4, 5, 7, 3, 2]
+    assert history.root_trials == trials + 1 and history._run_trials == runs + 1
+    assert history.root_hits == hits
+    history.append(2)
+    assert history.root_hits[4] == hits[4] + 1
+    assert history.roots == [2, 4, 5, 7, 3]
+
+
 def test_first_occurrence_skips_suffix_search_after_feedback(monkeypatch):
     searches = []
     scan = _History._continuations
