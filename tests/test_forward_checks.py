@@ -6,6 +6,7 @@ import json
 import weakref
 from contextlib import closing
 from dataclasses import asdict
+from functools import wraps
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,8 @@ from transformers import LlamaConfig, LlamaForCausalLM
 
 from dart.models.replay import CudaGraphTarget
 from dart.models.target import TargetModel
+from dart.verification import forward_checks
+from dart.verification.differential import GenerationCase, InvalidCheckCase, hf_decoder
 from dart.verification.forward_checks import check_forward_paths
 from dart.verification.state_checks import (
     RoundCase,
@@ -863,3 +866,92 @@ def test_forward_check_locates_first_bad_score(monkeypatch, prefill):
         failure, = (f for f in check.failures if f.kind == kind)
         assert failure.index == (0 if prefill else 1)
         assert "vocabulary index 11" in failure.detail and "-5000" in failure.detail
+
+
+@pytest.mark.parametrize("count", [1, 20])
+def test_greedy_reference_checks_the_whole_output(monkeypatch, count):
+    _, model = models()
+    case = GenerationCase("sample", (2, 3, 5), count)
+    tokens = hf_decoder(model)(case)
+    calls = []
+    forward = model.forward
+
+    @wraps(forward)
+    def record(*args, **kwargs):
+        out = forward(*args, **kwargs)
+        calls.append((kwargs["input_ids"].size(1), out.logits.size(1)))
+        return out
+
+    monkeypatch.setattr(model, "forward", record)
+    result = forward_checks.check_greedy_reference(model, case, tokens)
+    assert result.passed
+    assert calls == [(count + 2, count + 2), (3, 1)] + [(1, 1)] * (count - 1)
+    json.dumps(asdict(result))
+
+
+def test_greedy_reference_checks_the_supplied_ids_even_if_both_paths_agree():
+    _, model = models()
+    case = GenerationCase("sample", (2, 3), 3)
+    tokens = hf_decoder(model)(case)
+    tokens[-1] = (tokens[-1] + 1) % model.config.vocab_size
+    report = forward_checks.check_greedy_reference(model, case, tokens)
+    assert not report.passed
+    assert any(f.kind == "tokens" and f.index == 2 for f in report.failures)
+
+
+@pytest.mark.parametrize("index", [0, 1, 18])
+def test_greedy_reference_finds_the_score_in_a_reused_buffer(monkeypatch, index):
+    _, model = models()
+    case = GenerationCase("sample", (2, 3), 19)
+    tokens = hf_decoder(model)(case)
+    forward = model.forward
+    buffer = torch.empty(1, 20, model.config.vocab_size)
+
+    @wraps(forward)
+    def damage(*args, **kwargs):
+        out = forward(*args, **kwargs)
+        out.logits = buffer[:, :out.logits.size(1)].copy_(out.logits)
+        if out.logits.size(1) == 1 and out.past_key_values.get_seq_length() == index + 2:
+            out.logits[0, 0, 4] -= 1
+        return out
+
+    monkeypatch.setattr(model, "forward", damage)
+    result = forward_checks.check_greedy_reference(model, case, tokens)
+    assert not result.passed and not result.logits_bitwise
+    failure, = (f for f in result.failures if f.kind == "logits")
+    assert failure.index == index and "vocabulary index 4" in failure.detail
+
+
+def test_greedy_reference_checks_final_cache_even_on_early_eos(monkeypatch):
+    _, model = models()
+    case = GenerationCase("sample", (2, 3), 6)
+    first = hf_decoder(model)(case)[0]
+    model.generation_config.eos_token_id = [first, (first + 1) % model.config.vocab_size]
+    assert forward_checks.check_greedy_reference(model, case, [first]).passed
+    forward = model.forward
+
+    @wraps(forward)
+    def corrupt(*args, **kwargs):
+        out = forward(*args, **kwargs)
+        if out.logits.size(1) == 1:
+            out.past_key_values.layers[0].values.add_(1)
+        return out
+
+    monkeypatch.setattr(model, "forward", corrupt)
+    result = forward_checks.check_greedy_reference(model, case, [first])
+    assert not result.passed and not result.cache_bitwise
+    assert any(f.kind == "cache_values" for f in result.failures)
+
+
+@pytest.mark.parametrize(("budget", "tokens"), [
+    (0, []), (1, [1, 2]), (2, [1]), (2, [0, 1]), (1, [67]), (63, [0]), (1023, [0]),
+])
+def test_greedy_reference_rejects_invalid_paths_before_forward(monkeypatch, budget, tokens):
+    _, model = models()
+    model.config.eos_token_id = 0
+    if budget == 1023:
+        model.config.max_position_embeddings = 2048
+    case = GenerationCase("sample", (2, 3), budget)
+    monkeypatch.setattr(model, "forward", lambda **kw: pytest.fail("unexpected call"))
+    with pytest.raises(InvalidCheckCase):
+        forward_checks.check_greedy_reference(model, case, tokens)

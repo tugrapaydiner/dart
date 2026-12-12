@@ -1,4 +1,4 @@
-"""Compare a cached target block with independent full and cached HF paths."""
+"""Compare full and cached HF scores for blocks and greedy generations."""
 
 from __future__ import annotations
 
@@ -7,7 +7,14 @@ from dataclasses import dataclass
 
 import torch
 
-from dart.verification.differential import CheckFailure, InvalidCheckCase, _tokens
+from dart.models.target import _accepts_logits_to_keep
+from dart.verification.differential import (
+    CheckFailure,
+    GenerationCase,
+    InvalidCheckCase,
+    _eos_index,
+    _tokens,
+)
 from dart.verification.state_checks import (
     _cache_pairs,
     _check_reference_storage,
@@ -109,14 +116,17 @@ def _hidden_parts(rows, prefix_length):
     return (rows[:prefix_length], rows[prefix_length:]) if rows is not None else None
 
 
-def _cached_reference(model, prefix, tokens, prefill_length, hidden_options):
+def _cached_reference(model, prefix, tokens, prefill_length, hidden_options, *, last_only=False):
     start = len(prefix) if prefill_length is None else prefill_length
     stride = len(tokens) if prefill_length is None else 1
     ids = torch.tensor([prefix + tokens], dtype=torch.long, device=model.device)
     mask = torch.ones_like(ids)
     vocab = model.config.vocab_size
-    output = model(input_ids=ids[:, :start], attention_mask=mask[:, :start], use_cache=True, **hidden_options)
-    _check_reference_output(output, start, start, vocab)
+    options = {"logits_to_keep": 1} if last_only and _accepts_logits_to_keep(model.forward) else {}
+    output = model(input_ids=ids[:, :start], attention_mask=mask[:, :start], use_cache=True, **options, **hidden_options)
+    _check_reference_output(output, 1 if options else start, start, vocab)
+    if not tokens:  # The prompt alone decided the entire output.
+        return _snapshot(output.logits[0, :0], output.past_key_values, start, output.logits[0, -1].clone(), None)
     hidden = _store_reference_hidden(output, 0, start, ids.shape[1]) if hidden_options else None
     score_format = output.logits.dtype, output.logits.device
     for pos in range(start, ids.shape[1], stride):
@@ -311,3 +321,52 @@ def check_forward_paths(target, reference_model, prefix: Sequence[int], tokens: 
             predictions_full = predictions_incremental = failure
     return ForwardCheck(against_full, against_incremental, reference_check, predictions_full, predictions_incremental,
                         reference_prefill_length)
+
+
+@torch.inference_mode()
+def check_greedy_reference(model, case: GenerationCase, token_ids: Sequence[int], *,
+                           atol: float = 2e-6, rtol: float = 2e-5) -> ForwardComparison:
+    """Check a saved greedy output against full and tokenwise HF forwards.
+
+    Supply an idle eval model and the generated IDs without the prompt. The
+    output must end at EOS or the budget. Check each winner, every score and
+    the final cache before the last token. Score indices start at the first
+    generated token. No candidate runs and no model outputs are retained.
+    """
+    _validate_tolerances(atol, rtol)
+    if model.training:
+        raise ValueError("use an eval-mode reference model")
+    if len(case.prompt) + case.max_new_tokens > min(1024, model.config.max_position_embeddings):
+        raise InvalidCheckCase("case exceeds the reference check context limit")
+    tokens = _tokens(token_ids)
+    vocab = model.config.vocab_size
+    if not tokens or len(tokens) > case.max_new_tokens or max((*case.prompt, *tokens)) >= vocab:
+        raise InvalidCheckCase("supply a nonempty output within budget and vocabulary")
+    eos = getattr(model.generation_config, "eos_token_id", None)
+    if eos is None:
+        eos = model.config.eos_token_id
+    eos_ids = (eos,) if isinstance(eos, int) else eos or ()
+    stop = _eos_index(tokens, frozenset(eos_ids))
+    if len(tokens) != (case.max_new_tokens if stop is None else stop + 1):
+        raise InvalidCheckCase("output must stop at the first EOS or the token budget")
+
+    inputs = case.prompt + tokens[:-1]
+    output = _reference_forward(model, inputs)
+    _check_reference_output(output, len(inputs), len(inputs), vocab)
+    scores = output.logits[0, len(case.prompt) - 1:].clone()
+    full = _Snapshot(scores[1:], _copy_cache(output.past_key_values), len(inputs), scores[0], None)
+    del output
+    cached = _cached_reference(model, case.prompt, tokens[:-1], len(case.prompt), {}, last_only=True)
+    actual = torch.cat((cached.prefill_logits[None], cached.logits))
+    failures = []
+    step_ids, full_ids = actual.argmax(-1).tolist(), scores.argmax(-1).tolist()
+    for i, (token, step, whole) in enumerate(zip(tokens, step_ids, full_ids, strict=True)):
+        if token != step or token != whole:
+            failures.append(CheckFailure("tokens", i, f"cached {step}, full {whole}, expected {token}"))
+            break
+    diff = _score_failure(actual, scores, "logits", atol=atol, rtol=rtol)
+    if diff:
+        failures.append(diff)
+    cache, exact = _compare_cache(cached.cache, cached.length, full, atol=atol, rtol=rtol)
+    same = actual.dtype == scores.dtype and _same_bits(actual, scores)
+    return ForwardComparison((*failures, *cache), same, exact)
