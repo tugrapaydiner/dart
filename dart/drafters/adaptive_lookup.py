@@ -381,9 +381,9 @@ class AdaptiveLookupDrafter:
             self._block[rows] = _outcome_price(curve)
         self._tree = tables["tree_costs"]
         self._layouts = {}
-        root_widths = set()
-        if self._tree or 2 in self._block:  # A single root uses the two-row block price.
-            root_widths.update(_ROOT_WIDTHS.values())
+        root_widths = {rows - 1 for rows in self._tree}
+        if 2 in self._block:
+            root_widths.add(2)  # With just one root available, use the two-row block price.
         for entry in tables.get("tree_layouts", ()):
             parents = tuple(entry["parents"])
             cost = _outcome_price(entry["outcomes"]) if "outcomes" in entry else entry["cost"]

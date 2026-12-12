@@ -159,6 +159,18 @@ def test_frequent_roots_respect_prices_and_node_budget():
 
 
 @pytest.mark.parametrize("width", range(2, 16))
+def test_scalar_root_price_competes_with_other_widths(width):
+    prices = {rows: 2 for rows in range(3, 17)}
+    prices[width + 1] = 1  # One row holds the pending token.
+    drafter = AdaptiveLookupDrafter({1: 4}, prices)
+    tokens = list(range(20))
+    ranked = tokens[::-1]
+    assert drafter.propose_tree(tokens, 1) == DraftTree(ranked[:width], [-1] * width)
+    fallback = 2 if width > 2 else 0
+    assert drafter.propose_tree(tokens, 1, max_nodes=width - 1) == DraftTree(ranked[:fallback], [-1] * fallback)
+
+
+@pytest.mark.parametrize("width", range(2, 16))
 def test_measured_root_layout_fits_with_more_tokens_available(width):
     tokens = list(range(20))
     layout = {"parents": [-1] * width, "cost": 1}
