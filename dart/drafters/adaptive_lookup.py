@@ -337,9 +337,9 @@ class AdaptiveLookupDrafter:
     cost or outcomes keyed by accepted depth, from zero through the longest path.
     It overrides tree_costs for that exact packing. Supply block row 1 for greedy fallback.
     Missing shapes are skipped. With the tree verifier the drafter can choose
-    several branches. The block verifier uses linear candidates. A measured
-    copy can use up to fifteen draft positions. Requests longer than
-    max_history use greedy fallback.
+    several branches, including shorter forks with an exact layout price.
+    The block verifier uses linear candidates. A measured copy can use up to
+    fifteen draft positions. Requests longer than max_history use greedy fallback.
     """
 
     name = "adaptive_lookup"
@@ -399,6 +399,26 @@ class AdaptiveLookupDrafter:
         parents = tuple(DraftTree.from_branches(paths).parent) if paths else (-1,) * nodes
         return layouts.get(parents, fallback)
 
+    def _priced_shapes(self, history, max_tokens, max_nodes, allow_tree):
+        for name, depth, nodes, paths in history.offer_shapes(max_tokens, self._copy_widths):
+            if name == "pair" and nodes > depth and allow_tree and self._layouts:
+                for limit in range(1, depth):
+                    clipped = tuple(path[:limit] for path in paths)
+                    tree = DraftTree.from_branches(clipped)
+                    if len(tree) > max_nodes:
+                        break  # Deeper prefixes can only add nodes.
+                    if len(tree) == limit:
+                        continue  # The branches still share a single path.
+                    layouts = self._layouts.get(len(tree) + 1)
+                    cost = layouts.get(tuple(tree.parent)) if layouts else None
+                    if cost is not None:
+                        yield name, limit, len(tree), clipped, cost
+            if nodes > max_nodes or (nodes != depth and not allow_tree):
+                continue
+            cost = self._block.get(nodes + 1) if nodes == depth else self._branch_cost(nodes, paths)
+            if cost is not None:
+                yield name, depth, nodes, paths, cost
+
     def _choose(self, committed, max_tokens, max_nodes, eos, allow_tree):
         if len(committed) > self._max_history:
             if hasattr(self._request, "history"):
@@ -419,14 +439,10 @@ class AdaptiveLookupDrafter:
 
         best = (self._block[1], 1)
         choice = ()
-        for name, depth, nodes, paths in history.offer_shapes(max_tokens, self._copy_widths):
-            if nodes > max_nodes or (nodes != depth and not allow_tree):
-                continue
-            cost = self._block.get(nodes + 1) if nodes == depth else self._branch_cost(nodes, paths)
-            if cost is not None:
-                rank = (history.cost_per_token(name, depth, cost), nodes + 1)
-                if rank < best:
-                    best, choice = rank, paths
+        for name, depth, nodes, paths, cost in self._priced_shapes(history, max_tokens, max_nodes, allow_tree):
+            rank = (history.cost_per_token(name, depth, cost), nodes + 1)
+            if rank < best:
+                best, choice = rank, paths
         if not history.context[0] and best[1] > 1:
             return tuple((token,) for token in history.roots[:best[1] - 1])  # One row is pending.
         return choice

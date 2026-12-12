@@ -324,6 +324,45 @@ def test_layout_price_rejects_invalid_entries(layouts):
         AdaptiveLookupDrafter({1: 1}, tree_layouts=layouts)
 
 
+@pytest.mark.parametrize("limit", [2, 3, 4, 8])
+def test_measured_fork_depth_fits_a_larger_token_budget(limit):
+    fork = DraftTree.from_branches([[6, 10], [8, 11]])
+    costs = [{"parents": fork.parent, "cost": 0.25}]
+    drafter = AdaptiveLookupDrafter({1: 4, 3: 1}, tree_layouts=costs)
+    history = [2, 8, 11, 12, 13, 2, 6, 10, 14, 15, 2]
+    assert drafter.propose_tree(history, limit) == fork
+    assert drafter.propose_tree(history, limit, max_nodes=4) == fork
+    assert drafter.propose_tree(history, limit, max_nodes=3) == DraftTree.chain([6, 10])
+    assert drafter.propose_tree(history, 1) == DraftTree.chain([])
+    assert drafter.propose(history, limit) == [6, 10]
+
+
+@pytest.mark.parametrize("tail, shorter", [(0.5, True), (100, False)])
+def test_measured_fork_depth_competes_with_the_longer_tree(tail, shorter):
+    history = [2, 8, 11, 12, 13, 2, 6, 10, 14, 15, 2]
+    fork = DraftTree.from_branches([[6, 10], [8, 11]])
+    full = DraftTree.from_branches([[6, 10, 14, 15], [8, 11, 12, 13]])
+    layout = {"parents": fork.parent, "outcomes": {0: 0.5, 1: 0.5, 2: tail}}
+    drafter = AdaptiveLookupDrafter({1: 4}, {5: 0.01, 9: 2}, tree_layouts=[layout])
+    assert drafter.propose_tree(history, 4) == (fork if shorter else full)
+
+
+def test_measured_fork_depth_counts_shared_nodes_and_clips_at_eos():
+    history = [2, 6, 11, 12, 13, 2, 6, 10, 14, 15, 2]
+    fork = DraftTree.from_branches([[6, 10], [6, 11]])
+    drafter = AdaptiveLookupDrafter({1: 2}, tree_layouts=[{"parents": fork.parent, "cost": 0.5}])
+    assert drafter.propose_tree(history, 4, max_nodes=3) == fork
+    assert drafter.propose_tree(history, 4, eos_token_ids={11}) == DraftTree.chain([])
+
+
+def test_measured_fork_depth_requires_an_exact_price():
+    history = [2, 8, 11, 12, 13, 2, 6, 10, 14, 15, 2]
+    fan = {"parents": [-1] * 4, "cost": 0.1}
+    drafter = AdaptiveLookupDrafter({1: 2}, {5: 0.1}, tree_layouts=[fan])
+    assert drafter.propose_tree(history, 4) == DraftTree.chain([])
+    assert drafter.propose_tree(history, 2) == DraftTree.from_branches([[6, 10], [8, 11]])
+
+
 def test_layout_price_uses_the_tree_left_after_eos_clipping():
     parents = [-1, -1, 1]
     drafter = AdaptiveLookupDrafter({1: 4}, tree_layouts=[{"parents": parents, "cost": 0.25}])
