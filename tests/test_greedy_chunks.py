@@ -39,6 +39,30 @@ def test_full_outputs(pair, prompt, budget):
     assert target.greedy_generate(prompt, budget) == reference(base, prompt, budget)
 
 
+@pytest.mark.parametrize("bad", [[97], [False], [4, 5], []])
+def test_invalid_compact_single_prediction(pair, monkeypatch, bad):
+    _, target = pair
+    calls = []
+
+    def predict(*args):
+        assert not calls  # An empty response must not cause a retry loop.
+        calls.append(True)
+        return bad
+
+    monkeypatch.setattr(target, "forward_predictions", predict)
+    with pytest.raises(ValueError, match="prediction"):
+        target.greedy_generate([4, 7, 9], 2)
+
+
+@pytest.mark.parametrize("bad", [[97, 8], [1, -1], [4], [4, 5, 6], [95, 7]])
+def test_invalid_greedy_chunk(pair, monkeypatch, bad):
+    _, target = pair
+    target.eos_token_ids = frozenset({95})
+    monkeypatch.setattr(target, "forward_greedy", lambda *args: bad)
+    with pytest.raises(ValueError, match="prediction"):
+        target.greedy_generate([4, 7, 9], 3)
+
+
 @pytest.mark.parametrize("count", [1, 2, 4])
 def test_cache_and_followup(pair, count):
     base, target = pair

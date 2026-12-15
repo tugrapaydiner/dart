@@ -99,6 +99,35 @@ def models():
         torch.set_num_threads(threads)
 
 
+@pytest.mark.parametrize("pruned", [False, True])
+@pytest.mark.parametrize("bad", [
+    None, [10, 42], [10, 42, 8, 9, 3], [10, 67, 8, 9], [10, -1, 8, 9],
+    [10, 3.5, 8, 9], [True, 42, 8, 9], [10, 42, 8, 67],
+    torch.tensor([10, 42, 8, -1]), torch.tensor([10., 42., 8., 9.]), torch.ones(4, 1, dtype=torch.long),
+])
+def test_invalid_compact_block_rolls_back(models, bad, pruned):
+    target, _ = models
+    target.capture_predictions = True
+    target.eos_token_ids = frozenset({50})
+    state, _ = target.prefill([5, 7])
+    calls = []
+
+    def predict(state, tokens):
+        calls.append(list(tokens))
+        target.forward_block(state, tokens)
+        return bad
+
+    target.forward_predictions = predict
+    verify = verify_tree_greedy if pruned else verify_block_greedy
+    draft = DraftTree([11, 12, 50], [-1, 0, -1]) if pruned else [11, 12, 50]
+    with pytest.raises(ValueError, match="prediction"):
+        verify(target, state, [7, 10], draft, compute_entropy=False)
+    assert calls == [[7, 10, 11, 12]]
+    assert state.seq_len == 2 and not state._failed
+    clean, _ = target.prefill([5, 7])
+    torch.testing.assert_close(target.forward_block(state, [7]), target.forward_block(clean, [7]))
+
+
 @pytest.mark.parametrize("bad", [None, [11], [11, 12, 67], [11, -1, 12], [True, 11, 12]])
 def test_compact_tree_rolls_back_invalid_predictions(models, bad):
     target, _ = models

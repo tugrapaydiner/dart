@@ -23,7 +23,12 @@ from __future__ import annotations
 import torch
 
 from dart.models.replay import CudaGraphTarget
-from dart.models.target import TargetModel, TargetState, _native_method
+from dart.models.target import (
+    TargetModel,
+    TargetState,
+    _checked_predictions,
+    _native_method,
+)
 from dart.runtime.types import VerifyResult
 from dart.verification.greedy import (
     _cpu_greedy_indices,
@@ -74,8 +79,10 @@ def verify_block_greedy(
     forward = target.forward_predictions if compact else target.forward_block
 
     def decide(logits, predictions):
-        if predictions is None:
+        if predictions is None and logits is not None:
             predictions = _block_predictions(logits, p_len, forward_drafts)
+        else:
+            predictions = _checked_predictions(target, predictions, len(tokens))
         result = _block_result(tokens, p_len, draft_tokens, predictions, target.eos_token_ids,
                                logits if compute_entropy else None)
         return p_len - 1 + len(result.committed), result

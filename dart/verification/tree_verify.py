@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import torch
 
-from dart.models.target import TargetModel, TargetState
+from dart.models.target import TargetModel, TargetState, _checked_predictions
 from dart.runtime.types import DraftTree as DraftTree
 from dart.runtime.types import VerifyResult
 from dart.verification.greedy import (
@@ -158,16 +158,12 @@ def _verify_branches(target, state, pending_block, draft_tree, n, edges, base_le
     path_only = False
     compact = not compute_entropy and getattr(target, "capture_predictions", False)
     predict_tree = getattr(target, "forward_tree_predictions", None) if compact and not causal else None
-    if causal and compact:
-        preds = target.forward_predictions(state, pending_block + tokens)
-    elif callable(predict_tree):
-        preds = predict_tree(state, pending_block, tokens, parents)
-        if not isinstance(preds, (list, tuple)) or len(preds) != p_len + len(tokens):
-            raise ValueError("expected one prediction per packed row")
-        config = getattr(getattr(target, "model", None), "config", None)
-        vocab = getattr(config, "vocab_size", None)
-        if any(type(t) is not int or t < 0 or (type(vocab) is int and t >= vocab) for t in preds):
-            raise ValueError("invalid tree prediction ID")
+    if compact and (causal or callable(predict_tree)):
+        if causal:
+            preds = target.forward_predictions(state, pending_block + tokens)
+        else:
+            preds = predict_tree(state, pending_block, tokens, parents)
+        preds = _checked_predictions(target, preds, p_len + len(tokens), packed=not causal)
     else:
         logits = (target.forward_block(state, pending_block + tokens) if causal
                   else target.forward_tree(state, pending_block, tokens, parents))

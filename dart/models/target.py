@@ -472,13 +472,36 @@ def _greedy_token(scores: Tensor, argmax=None) -> int:
     return int(index.item())
 
 
+def _checked_predictions(target, ids, rows: int, *, chunk: bool = False, packed: bool = False):
+    if not packed and isinstance(ids, Tensor) and ids.ndim == 1 and ids.layout == torch.strided:
+        if ids.numel() > rows:
+            raise ValueError("invalid prediction count")
+        ids = ids.tolist()
+    if not isinstance(ids, (list, tuple)) or not 0 < len(ids) <= rows:
+        raise ValueError("invalid prediction count")
+    config = getattr(getattr(target, "model", None), "config", None)
+    vocab = getattr(config, "vocab_size", None)
+    if any(type(t) is not int or t < 0 or (type(vocab) is int and t >= vocab) for t in ids):
+        raise ValueError("invalid prediction ID")
+    if chunk:
+        if any(t in target.eos_token_ids for t in ids[:-1]):
+            raise ValueError("greedy predictions continue past EOS")
+        if ids[-1] in target.eos_token_ids:
+            return ids  # Only a greedy chunk can stop short.
+    if len(ids) != rows:
+        raise ValueError("expected one prediction per row")
+    return ids
+
+
 def _greedy_step(target, state, pending: int, remaining: int) -> list[int]:
     sizes = getattr(target, "greedy_chunk_sizes", ())
     if sizes:
         count = max((size for size in sizes if size <= remaining), default=1)
-        return target.forward_greedy(state, pending, count)
+        ids = target.forward_greedy(state, pending, count)
+        return _checked_predictions(target, ids, count, chunk=True)
     if getattr(target, "capture_predictions", False):
-        return target.forward_predictions(state, [pending])
+        ids = target.forward_predictions(state, [pending])
+        return _checked_predictions(target, ids, 1)
     scores = target.forward_block(state, [pending])[-1]
     return [_greedy_token(scores)]
 
