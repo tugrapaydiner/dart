@@ -13,6 +13,7 @@ from dart.drafters.ngram import NGramDrafter
 from dart.models.target import TargetModel
 from dart.runtime.engine import DartEngine
 from dart.runtime.types import GenerationOutput
+from dart.verification import forward_checks
 from tests.conftest import build_tiny_target
 from tests.test_corpus_eval import Tokenizer as DecodeTokenizer
 from tests.test_corpus_eval import records
@@ -80,7 +81,79 @@ def test_check_command_defaults_to_validation_and_records_complete_matches(local
     assert len(report["target"]["weights_sha256"]) == 64
     assert report["preset"]["target"]["local_files_only"] is True
     assert report["environment"]["dart"]
+    assert "reference_scores" not in report["summary"]
     assert seen == [17] and len(built) == 1
+
+
+def test_reference_scores_reuse_the_original_norm_control(local_model, tmp_path, monkeypatch):
+    directory, built = local_model
+    monkeypatch.setattr("dart.data.pilot.build_pilot", lambda seed: records())
+    check = forward_checks.check_greedy_reference
+    calls = []
+
+    def record(model, case, tokens, **kwargs):
+        assert model is built[1][1].target.model
+        calls.append((case.name, case.max_new_tokens, tokens))
+        return check(model, case, tokens, **kwargs)
+
+    monkeypatch.setattr(forward_checks, "check_greedy_reference", record)
+    output = tmp_path / "scores.json"
+    assert cli.main(["check", "--model", str(directory), "--reference-scores", "--native-rms-norm",
+                     "--norm-control", "--out", str(output)]) == 0
+    report = json.loads(output.read_text())
+    assert calls == [(row["id"], row["max_new_tokens"], row["token_ids"]) for row in report["outputs"]]
+    assert report["summary"]["reference_scores"] == {"prompts": 2, "atol": 1e-5, "rtol": 1e-4}
+
+
+def test_reference_scores_use_tokenizer_eos_and_write_only_on_request(local_model, tmp_path, monkeypatch, capsys):
+    directory, _ = local_model
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("dart.data.pilot.build_pilot", lambda seed: records()[:1])
+    monkeypatch.setattr(Tokenizer, "eos_token_id", 0)
+    original = build_tiny_target
+
+    def zero_head():
+        target = original()
+        target.model.lm_head.weight.zero_()  # Token zero wins every tie.
+        return target
+
+    monkeypatch.setattr(sys.modules[__name__], "build_tiny_target", zero_head)
+    assert cli.main(["check", "--model", str(directory), "--reference-scores"]) == 0
+    out = capsys.readouterr().out
+    assert '"early_eos_count": 1' in out and '"reference_scores"' in out
+    assert not (tmp_path / "runs").exists()
+
+
+def test_reference_scores_stop_before_candidate_on_score_drift(local_model, tmp_path, monkeypatch, capsys):
+    directory, _ = local_model
+    monkeypatch.setattr("dart.data.pilot.build_pilot", lambda seed: records()[:1])
+    build = build_tiny_target
+
+    def damaged():
+        target = build()
+
+        def shift(module, inputs, result):
+            if result.logits.size(1) > 3:  # Only the full reference includes the continuation.
+                result.logits[0, -1].add_(0.125)
+
+        target.model.register_forward_hook(shift)
+        return target
+
+    monkeypatch.setattr(sys.modules[__name__], "build_tiny_target", damaged)
+    monkeypatch.setattr(DartEngine, "generate", lambda *a, **kw: pytest.fail("ran candidate"))
+    output = tmp_path / "bad.json"
+    with pytest.raises(SystemExit) as error:
+        cli.main(["check", "--model", str(directory), "--reference-scores", "--out", str(output)])
+    assert error.value.code == 2 and not output.exists()
+    message = capsys.readouterr().err
+    assert "a: HF reference logits" in message and "vocabulary index" in message
+
+
+def test_reference_scores_require_a_model(capsys):
+    with pytest.raises(SystemExit) as error:
+        cli.main(["check", "--reference-scores", "--synthetic"])
+    assert error.value.code == 2
+    assert "--reference-scores requires --model" in capsys.readouterr().err
 
 
 def test_check_command_reads_an_explicit_versioned_split(local_model, tmp_path, monkeypatch):

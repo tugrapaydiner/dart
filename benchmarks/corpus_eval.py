@@ -12,6 +12,8 @@ from dart.models.target import TargetModel
 from dart.runtime.engine import DartEngine
 from dart.runtime.metrics import output_hash
 from dart.runtime.types import DecodeConfig
+from dart.verification import forward_checks
+from dart.verification.differential import GenerationCase
 
 
 def output_stats(token_ids: list[int], eos_ids: frozenset[int], budget: int) -> dict:
@@ -45,7 +47,7 @@ def _summarize(rows: list[dict]) -> dict:
 
 def evaluate_corpus(
     engine: DartEngine, records: list[Prompt], config: DecodeConfig | None = None,
-    progress=None, *, reference_target: TargetModel | None = None,
+    progress=None, *, reference_target: TargetModel | None = None, reference_scores: bool = False,
 ) -> dict:
     """Full-output correctness and acceptance checks, with no latency claims."""
     validate_records(records)
@@ -71,11 +73,22 @@ def evaluate_corpus(
     prompts = [encode_prompt(row, target.tokenizer, target.model.config.max_position_embeddings) for row in records]
     if len({tuple(ids) for ids in prompts}) != len(prompts):
         raise ValueError("corpus contains duplicate tokenized prompts")
-    references = {budget: build_hf_method(reference_target or target, budget)
+    reference = reference_target or target
+    references = {budget: build_hf_method(reference, budget)
                   for budget in {row.max_new_tokens for row in records}}
+    tolerances = {"atol": 1e-5, "rtol": 1e-4}
     results = []
     for index, (record, prompt) in enumerate(zip(records, prompts)):
         expected = references[record.max_new_tokens](prompt)
+        if reference_scores:
+            case = GenerationCase(record.id, tuple(prompt), record.max_new_tokens)
+            check = forward_checks.check_greedy_reference(
+                reference.model, case, expected.token_ids, eos_token_ids=tuple(reference.eos_token_ids), **tolerances,
+            )
+            if not check.passed:
+                failure = check.failures[0]
+                where = "" if failure.index is None else f" at index {failure.index}"
+                raise ValueError(f"{record.id}: HF reference {failure.kind}{where}: {failure.detail}")
         kind = {"instruction": "chat", "code": "code", "structured": "json", "repetition": "chat"}[record.workload]
         cfg = replace(config, max_new_tokens=record.max_new_tokens, prompt_kind=kind)
         output = engine.generate(prompt, cfg)
@@ -91,6 +104,9 @@ def evaluate_corpus(
         })
         if progress is not None:
             progress(index + 1, len(records))
+    summary = _summarize(results)
+    if reference_scores:
+        summary["reference_scores"] = {"prompts": len(results), **tolerances}
     return {
         "split": records[0].split, "selected_corpus_hash": corpus_hash(records),
         "reference": "plain HF greedy (original RMSNorm)" if reference_target is not None else "plain HF greedy",
@@ -100,7 +116,7 @@ def evaluate_corpus(
         "prompt_kind_scope": "code and structured workloads map to code/json; instruction and repetition map to chat",
         "repetition_scope": "fraction of repeated overlapping four-token windows in generated output",
         "measurement_scope": "correctness and acceptance only; latency requires repeated benchmark timing",
-        "summary": _summarize(results),
+        "summary": summary,
         "by_workload": {
             kind: _summarize([row for row in results if row["workload"] == kind])
             for kind in sorted({row["workload"] for row in results})
