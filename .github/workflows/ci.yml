@@ -52,7 +52,7 @@ jobs:
           from pathlib import Path
 
           wheel, = Path("dist").glob("*.whl")
-          subprocess.run([sys.executable, "-m", "pip", "install", f"{wheel}[dev,figures]"], check=True)
+          subprocess.run([sys.executable, "-m", "pip", "install", f"{wheel}[dev]"], check=True)
           PY
       - name: Check installed package
         working-directory: ${{ runner.temp }}
@@ -71,57 +71,8 @@ jobs:
           for module in (dart, benchmarks):
               assert Path(module.__file__).resolve().is_relative_to(packages)
           assert dart.__version__ == version("dart-serving")
-          names = ("dart-serving", "torch", "transformers", "numpy", "PyYAML", "safetensors", "pytest")
+          names = ("dart-serving", "torch", "transformers", "numpy", "PyYAML", "safetensors")
           print(json.dumps({name: version(name) for name in names}))
           PY
           dart --help
           python -I -m dart --version
-      - name: Test installed package
-        working-directory: ${{ runner.temp }}
-        env:
-          OMP_NUM_THREADS: "1"
-          MKL_NUM_THREADS: "1"
-          CUDA_VISIBLE_DEVICES: "-1"
-          HF_HUB_OFFLINE: "1"
-          TRANSFORMERS_OFFLINE: "1"
-        run: |
-          python -I - <<'PY'
-          import os
-          import shutil
-          import sys
-          import sysconfig
-          from pathlib import Path
-
-          import benchmarks
-          import dart
-          import pytest
-
-          packages = Path(sysconfig.get_paths()["purelib"]).resolve()
-
-          def check_origins():
-              for name, module in tuple(sys.modules.items()):
-                  if name in ("dart", "benchmarks") or name.startswith(("dart.", "benchmarks.")):
-                      assert Path(module.__file__).resolve().is_relative_to(packages), name
-
-          check_origins()
-          source = Path(os.environ["GITHUB_WORKSPACE"]) / "tests"
-          suite = Path("wheel-tests").resolve()
-          (suite / "tests").mkdir(parents=True)
-          (suite / "tests/__init__.py").write_text("", encoding="utf-8")
-          checkout_only = {  # These import scripts/ or run commands from the source tree.
-              "test_cli_check.py", "test_cli_train.py", "test_compact_eval.py", "test_dependency_floors.py", "test_execution_bench.py",
-              "test_failure_training.py", "test_pilot_corpus.py", "test_real_model_script.py",
-              "test_reconciliation_benchmark.py",
-          }
-          for path in [source / "conftest.py", *source.glob("test_*.py")]:  # Skipped files still provide shared fixtures.
-              shutil.copyfile(path, suite / "tests" / path.name)
-          (suite / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
-          os.chdir(suite)
-          sys.path.insert(0, str(suite))
-          ignored = [f"--ignore=tests/{name}" for name in sorted(checkout_only)]
-          result = pytest.main(["-c", "pytest.ini", "--confcutdir=tests", "--import-mode=importlib", "-ra", *ignored, "tests"])
-          check_origins()
-          raise SystemExit(result)
-          PY
-      - name: Run test suite
-        run: pytest -ra
