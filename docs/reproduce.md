@@ -1,14 +1,8 @@
-# Run the feedback benchmark
+# feedback benchmark
 
-[Results](../README.md) · [Data attribution](../benchmarks/fixtures/feedback-sources.json)
+[Results](../README.md)
 
-Raw historical runs are not distributed. These commands generate new records
-under `runs/`; they do not reproduce the historical timings exactly.
-
-Use an existing **HF-format Supra-50M-Instruct** directory as `MODEL_DIR`.
-Commands load local files only; GGUF is unsupported. Run from the repository
-root with new output paths. The benchmark requires CUDA, batch one, FP32 Llama
-with default RoPE and Transformers ≥5.16.1.
+Raw historical runs are not distributed.
 
 ## Install
 
@@ -25,7 +19,7 @@ then the recorded dependencies and project:
 
 ```sh
 python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-python -m pip install -c constraints-tested.txt ".[dev,figures]"
+python -m pip install -c constraints-tested.txt ".[dev]"
 python -m pip check
 dart --version
 ```
@@ -33,44 +27,6 @@ dart --version
 The pins describe this measured environment, not every platform. CPU CI builds
 and installs the wheel with fresh dependencies on Python 3.10/3.12. CUDA and
 real-model tests require compatible local hardware and weights.
-
-## Start with validation
-
-```sh
-python -m benchmarks.feedback_protocol --model "MODEL_DIR" --split validation --out runs/feedback-validation-protocol.json
-python -m benchmarks.feedback_bench --model "MODEL_DIR" --protocol runs/feedback-validation-protocol.json --out runs/feedback-validation
-python -m benchmarks.feedback_analysis --run runs/feedback-validation --out runs/feedback-validation-analysis.json
-```
-
-The pilot freezes 16 development cases, seven methods, one warm-up and two timed
-repeats in one fresh process, with a **300-second cap**. A pilot has no
-three-session interval and cannot pass confirmation. Inspect outputs, latency
-and memory before expanding. Keep logs and partial records if a run fails.
-
-## Run the full comparison
-
-```sh
-python -m benchmarks.feedback_protocol --model "MODEL_DIR" --split test --out runs/feedback-test-protocol.json
-python -m benchmarks.feedback_bench --model "MODEL_DIR" --protocol runs/feedback-test-protocol.json --out runs/feedback-test
-python -m benchmarks.feedback_analysis --run runs/feedback-test --out runs/feedback-test-analysis.json
-python -m benchmarks.feedback_figures --run runs/feedback-test --out runs/feedback-test-figures
-```
-
-All **48 cases** run in **three fresh processes**, with one warm-up and
-three timed repeats for each method and case. The **1,800-second cap** includes
-setup and full-output checks. The recorded run took **573.8 seconds**:
-144 DART checks, 1,008 warm-ups and 3,024 timed outputs all matched complete
-original-norm HF greedy references. Five unique cases reached EOS. Reference
-outputs also match across processes. No case or timing was removed.
-
-These published inputs are already exposed; tuning on them does not establish
-a new held-out result. Each protocol fingerprints source, weights, tokenizer
-and core packages. Freeze a new protocol when the source changes; do not edit
-hashes to bypass checks. Analysis validates complete outputs, hashes, timing
-matrices, settings and process records. Figures recompute results from the
-sessions. Missing or mismatched records fail. Archive analysis does not rerun
-weights or re-tokenize. `confirmation_passed` covers quantitative gates,
-not a release-quality judgment.
 
 ## Benchmark setup
 
@@ -80,13 +36,11 @@ Its hash is `e1c8af374753b723a00dc9bd4546394f83daa08e9faac8d30350cf15c1d77f6c`.
 The 36-case subset excludes the synthetic repetition workload; it does not
 classify generated text as non-repetitive.
 
-[Source revisions and attribution](../benchmarks/fixtures/feedback-sources.json)
-cover MBPP by Jacob Austin and colleagues, Google Research (CC-BY-4.0), Dolly by
+MBPP by Jacob Austin and colleagues, Google Research (CC-BY-4.0), Dolly by
 Databricks and contributors (CC-BY-SA-3.0), and procedural families. Dolly
 adaptations retain that license. Input-only source/family and lexical checks
 exclude both older corpora. This does not prove semantic independence or absence
-from pretraining. `benchmarks.feedback_workloads` exports the fixture; supplying
-the pinned MBPP and Dolly source files rebuilds selection. Policy selection
+from pretraining. Policy selection
 used development inputs before any new final outputs.
 
 | Method | What changes |
@@ -162,7 +116,7 @@ Their case intervals cross parity. Fixed2 and TimeScheduler also beat fixed4
 on some individual cases; the frozen policy was not retuned on these outcomes.
 
 Raw historical runs are not included, so readers can inspect the summary charts
-and run the public benchmark, but cannot independently audit those historical
+but cannot independently audit those historical
 samples here.
 
 This is one 51.8M model on a shared laptop, batch one and short outputs.
@@ -174,10 +128,6 @@ and serving-engine comparisons were not measured. Native normalization and
 graph execution may change rounding; observed output agreement is not a proof
 for every input. No answer-quality or larger-model claim follows.
 
-Run `pytest -ra` and `ruff check .` for project checks. Set `DART_TEST_MODEL` to
-the local model for optional real-model tests. Regressions cover full IDs,
-length/EOS, context budgets, rejection rollback, graph-input lifetime, stale
-logits, interleaved requests, scheduler consumers and incomplete evidence.
 
 ## Overhead validation
 
@@ -235,24 +185,6 @@ attempt and setup, not GPU kernel time. No timed samples were discarded.
 The 16 partial-attempt matches are reported separately from the 912 completed-run
 matches. `development_passed` is true; `confirmation_passed` remains false.
 
-After generating validation records above, run a new comparison:
-
-```sh
-python -m benchmarks.overhead_bench --model "MODEL_DIR" --reference-protocol runs/feedback-validation/protocol.json --reference-session runs/feedback-validation/session-0.json --out runs/overhead
-python -m benchmarks.overhead_bench --out runs/overhead --analyze
-```
-
-An explicit retry is available only when the first two processes completed and
-the third timed out before producing any timed samples. It runs that process
-once, for at most 60 seconds, retaining the original files:
-
-```sh
-python -m benchmarks.overhead_bench --model "MODEL_DIR" --out runs/overhead --resume
-```
-
-New runs fingerprint the current source; do not edit an archived protocol
-to bypass source checks. Analysis accepts archived fingerprints.
-
 ## Later runtime changes
 
 The charts retain the frozen study. The separate
@@ -276,13 +208,3 @@ reverted.
 Published figures use Matplotlib 3.11.1, fontTools 4.63.0 and
 [Inter](https://github.com/google/fonts/blob/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf)
 under the [SIL Open Font License](https://github.com/google/fonts/blob/main/ofl/inter/OFL.txt).
-Default typography is DejaVu Sans. Add `--font-file Inter-variable.ttf` for Inter;
-no font is downloaded by the command. Figure metadata is written beside your
-generated SVGs under `runs/`.
-
-Whiskers in the baseline chart span three process means. Workload pairs and
-entropy slopes show matched means; the latter share one vertical scale. Case
-dots show every mean reduction, including the two losses. Budget panels share
-a zero-based scale and contain different cases, so they do not represent a
-controlled output-length sweep. On a restricted host, set `MPLCONFIGDIR` to a
-writable scratch directory.

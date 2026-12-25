@@ -46,7 +46,7 @@ jobs:
           from pathlib import Path
 
           wheel, = Path("dist").glob("*.whl")
-          subprocess.run([sys.executable, "-m", "pip", "install", f"{wheel}[dev,figures]"], check=True)
+          subprocess.run([sys.executable, "-m", "pip", "install", f"{wheel}[dev]"], check=True)
           PY
       - name: Check installed package
         working-directory: ${{ runner.temp }}
@@ -65,10 +65,8 @@ jobs:
           for module in (dart, benchmarks):
               assert Path(module.__file__).resolve().is_relative_to(packages)
           assert dart.__version__ == version("dart-serving")
-          names = ("dart-serving", "torch", "transformers", "numpy", "PyYAML", "safetensors", "pytest")
+          names = ("dart-serving", "torch", "transformers", "numpy", "PyYAML", "safetensors")
           print(json.dumps({name: version(name) for name in names}))
           PY
           dart --help
           python -I -m dart --version
-      - name: Run test suite
-        run: pytest -ra

@@ -16,13 +16,6 @@ data:
   prompt_len: 24
   continuation_len: 32
   seed: 7
-  # On a real (tokenizer-backed) target, train on the domain mixture from
-  # docs/design.md §8.1 instead of random tokens. Ignored for tiny targets.
-  # prompt_files:
-  #   - benchmarks/prompts/code.jsonl
-  #   - benchmarks/prompts/json_tool.jsonl
-  #   - benchmarks/prompts/math.jsonl
-  #   - benchmarks/prompts/long_context.jsonl
 
 training:
   steps: 900

@@ -4,7 +4,7 @@
 
 Exact greedy decoding with n-gram drafts and CUDA replay. No extra learned weights.
 
-**[Run & reproduce →](docs/reproduce.md)** · [Benchmark setup](docs/reproduce.md#benchmark-setup) · [How it works](#how-it-works)
+**[Run →](docs/reproduce.md)** · [Benchmark setup](docs/reproduce.md#benchmark-setup) · [How it works](#how-it-works)
 
 ### Frozen benchmark
 
@@ -65,5 +65,5 @@ parity. [Measurement scope →](docs/reproduce.md#losses-and-limits)
 Peak allocation is **0.589 GiB**, including two model copies and shared workspaces.
 No larger-model, answer-quality or independent-reproduction result is claimed.
 
-**[Reproduce →](docs/reproduce.md)** · [Development & alternatives](docs/reproduce.md#later-runtime-changes) ·
-[Apache-2.0](LICENSE) · [Data attribution](benchmarks/fixtures/feedback-sources.json) · [Cite DART](CITATION.cff)
+[Development & alternatives](docs/reproduce.md#later-runtime-changes) ·
+[Apache-2.0](LICENSE) · [Cite DART](CITATION.cff)
