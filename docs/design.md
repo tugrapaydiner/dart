@@ -2,7 +2,7 @@
 
 This is the engineering design for DART (Diffusion-Augmented Reliable
 Transformer Serving). It states the system's contract, the design of each
-component, and the evaluation protocol. Code comments cite sections of this
+component. Code comments cite sections of this
 document as `docs/design.md §N`. For the result figures and headline claims,
 see the [README](../README.md); for the formal exactness statement and its
 caveats, see [exactness_contract.md](exactness_contract.md).
@@ -125,7 +125,7 @@ dart/
   kv/            quantized cache, codecs, residency, prefetch
   attention/     sliding-window+global, block-sparse, verifier masks, Triton
   models/        target wrapper, tokenizer bridge, teacher-trace capture
-configs/  benchmarks/  scripts/  tests/  docs/
+configs/  benchmarks/  scripts/  docs/
 ```
 
 ## §4 Target model
@@ -135,8 +135,7 @@ improves on it. `dart/models/target.py` wraps a Hugging Face causal LM (or
 the seeded tiny reference model used by the test suite) behind a minimal
 interface: `prefill`, `forward_block`, `crop`, `greedy_generate`. Because
 exactness is weight-independent (§2.1), the entire verification suite runs
-on the tiny CPU target with no downloads; `scripts/run_real_model.py`
-validates the same property against real checkpoints. Model-specific
+on the tiny CPU target with no downloads. Model-specific
 serving details (chat templates, EOS conventions, attention backends) are
 config concerns, not engine concerns.
 
@@ -199,7 +198,7 @@ drafters degrade to chains.
 
 Lanes are interchangeable behind the verifier; they differ only in how
 cheaply they approximate the target's argmax continuation. The operative
-metric is acceptance (§13.2), never the drafter's own fluency.
+metric is acceptance, never the drafter's own fluency.
 
 ### §6.1 n-gram retrieval
 
@@ -244,7 +243,7 @@ Two token-selection lanes with cost flat (or sublinear) in context length:
 — top-k context blocks by embedding relevance (`attention/block_sparse.py`,
 MSA-style). Both mispredict exactly where dropped context mattered, which
 the verifier converts from a correctness bug into a measurable acceptance
-dip (§15).
+dip.
 
 ## §7 Canvas reconciliation
 
@@ -278,8 +277,7 @@ the same prompt set, and the comparison repeats over several prompt seeds;
 the claim is the mean ± sample std of the per-seed improvement. Headline
 metric: **accepted tokens per diffusion forward**, with exact-match rate as
 a gate on both arms and recovery success rate (warm rounds with ≥1 accepted
-token) as a diagnostic. `scripts/run_reconciliation_ablation.py` implements
-the protocol; the pre-registered success threshold was ≥20% improvement.
+token) as a diagnostic.
 
 ## §8 Training the diffusion drafter
 
@@ -289,8 +287,7 @@ Supervision comes from the target itself (`models/hidden_trace.py`): greedy
 continuations, per-token logits, entropies, and hidden states captured over
 a prompt corpus. Training contexts must include *mid-generation* positions,
 not only prompt-boundary positions — training only at the boundary is the
-measured "offset degeneracy" failure of
-[failure_cases.md](failure_cases.md).
+measured "offset degeneracy" failure.
 
 ### §8.2 Corruption
 
@@ -299,8 +296,7 @@ token replacement, span permutation, entropy-weighted noise (high-entropy
 positions get more noise), and syntax-aware noise that sometimes preserves
 braces/indentation so code training stays stable (`diffusion/noise.py`).
 High noise floors matter: at decode time the canvas starts fully masked, and
-training distributions that are too clean produce exposure bias (measured;
-see [failure_cases.md](failure_cases.md)).
+training distributions that are too clean produce exposure bias.
 
 ### §8.3 Losses
 
@@ -348,10 +344,7 @@ Measured quantities: moved tensors/bytes, transfer time, verifier stall.
 
 Do not optimize perplexity. Optimize **accepted draft length per unit
 verifier cost**. A codec that slightly worsens perplexity may be excellent
-if it preserves the target argmax over long spans; the acceptance-vs-bits
-curve per task family is the publishable object (§13.2), and the measured
-collapse point at low bits is a feature of the report, not a secret
-([failure_cases.md](failure_cases.md)).
+if it preserves the target argmax over long spans.
 
 ### §9.4 Sensitive-position precision policy
 
@@ -423,84 +416,3 @@ page rendering the decode side-by-side: baseline target decoding against
 DART exact mode, with matching output hashes, per-round accept/reject
 visualization, lane-switching decisions, and KV memory. The demo exists to
 make the contract *visible*: identical bytes, fewer target forwards.
-
-## §13 Benchmark protocol
-
-### §13.1 Workloads
-
-Prompt families under `benchmarks/prompts/`: code completion, JSON/tool
-calling, chat, math, long-context. These stress respectively: syntax
-exactness, structured-output exactness, generality, entropy, and KV
-pressure. External harnesses (HumanEval/SWE-bench/LongBench) are roadmap
-items (§16) and must run on a network-open box.
-
-### §13.2 Metrics
-
-System: tokens/sec, per-phase wall time (draft vs verify), GPU peak memory,
-KV bytes (logical vs physical). Verification: exact-match rate vs target
-greedy (a **gate**, not a metric — any row below 1.000 fails the run);
-acceptance rate by lane; tokens committed per verify round; rejection
-position distribution; accepted tokens per diffusion forward (§7.3).
-Acceptance metrics are hardware-independent; wall-clock claims are only
-reported from the hardware that produced them.
-
-### §13.3 Required comparisons
-
-`benchmarks/run_bench.py` produces: target-only (ground truth), n-gram,
-AR-draft, compressed-KV at each bit-width, sparse, diffusion-discard,
-diffusion-reconcile, MTP. Untrained drafters are labelled `_untrained`;
-their rows validate machinery, not performance. The lossy direct-decode
-baseline (compressed KV trusted, no verification) is included to show what
-the verifier is buying.
-
-### §13.4 Success criteria
-
-Pre-registered tiers. Minimum credible: 100% exact-match on the
-deterministic suite, ≥1.3× measured speedup on at least one real workload,
-clear long-context memory reduction, complete ablations and failure
-analysis. Strong: ≥2× batch-1 decode throughput on selected workloads, ≥50%
-KV memory reduction at 128K context, reconciliation ≥+20% accepted tokens
-per diffusion forward. Claims must always distinguish measured numbers from
-roofline projections.
-
-## §14 Honest-reporting rules
-
-Never claim "always faster" or "quality unchanged." Claim: measured
-exact-match rate, acceptance and throughput on named workloads and named
-hardware, and where the approach fails. Projections must be labelled as
-projections everywhere they appear, including figures. Comparisons against
-published systems use their papers' numbers on their hardware and say so —
-positioning, not head-to-head. Never compare DART to hosted chat models on
-answer quality; DART is a serving layer and inherits quality from its
-target. Verify external claims and availability again before publishing
-them.
-
-## §15 Failure analysis
-
-Failures are investigated and published, not hidden
-([failure_cases.md](failure_cases.md) is the live document). Every failure
-entry carries cause and mitigation; measured failures (offset degeneracy,
-exposure bias, low-bit acceptance collapse) include the numbers. The sparse
-lanes' failure mode — mispredicting exactly where dropped context mattered —
-is the canonical example of the verifier converting a correctness bug into a
-visible acceptance dip.
-
-## §16 Roadmap
-
-In rough order of value:
-
-* **GPU kernel validation.** The Triton sources under
-  `attention/triton_kernels/` ship with CPU-tested torch references;
-  compile, validate, and profile them on GPU (Nsight), then wire them into
-  the compressed-KV lane.
-* **Tree verification extensions.** §5.4 ships greedy tree verification;
-  sampling-mode trees (SpecInfer-style multi-branch speculative sampling)
-  and learned branch scoring remain open.
-* **Nibble packing** inside `QuantStore`; async KV prefetch overlap is
-  interface-ready (`kv/prefetch.py`).
-* **vLLM/SGLang backends** behind the `TargetModel` interface, including
-  off-the-shelf block-diffusion checkpoints as the §6.3 lane.
-* **Batched serving** (>1 sequence) after re-validating the floating-point
-  chunk-shape caveat under batching.
-* **External harnesses** (HumanEval, SWE-bench Lite, LongBench/RULER) for
-  workload-level acceptance curves.

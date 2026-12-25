@@ -48,8 +48,7 @@ the same end-to-end byte-identity tests. Greedy/exact mode only.
   `mode="exact_sampling"` implements speculative sampling (accept draft d
   w.p. `min(1, p(d)/q(d))`, residual resampling, bonus sampling); the
   emitted distribution equals the target's exactly - verified by
-  Monte-Carlo against the production code path in
-  tests/test_sampling_and_approx.py. A sampled run does NOT reproduce any
+  Monte-Carlo against the production code path. A sampled run does NOT reproduce any
   particular baseline trace, and metadata reports
   `exact_greedy_equivalent: false`, `distribution_exact: true`.
 * **Floating-point chunk-shape caveat.** Verifying K tokens in one pass
@@ -76,13 +75,3 @@ the same end-to-end byte-identity tests. Greedy/exact mode only.
   honest `exact_greedy_equivalent` (true only when every committed token
   was eventually argmax-checked and none diverged). Modes are never
   silently mixed (design.md §2.4).
-
-## What would break the contract (and how tests catch it)
-
-| Bug class | Guard |
-|---|---|
-| KV not rolled back after rejection | `test_crop_restores_exact_state`, verifier equivalence tests |
-| Off-by-one in pending-token bookkeeping | engine-vs-baseline identity tests across prompt/budget matrix |
-| EOS committed but generation continues | forced-EOS tests (engine + verifier level) |
-| Draft tokens leaking into output uncommitted | adversarial/constant drafter identity tests |
-| Token budget overshoot | `test_engine_respects_token_budget_exactly` |
