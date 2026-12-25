@@ -24,7 +24,7 @@ Repository = "https://github.com/tugrapaydiner/dart"
 dart = "dart.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0", "pytest-timeout", "ruff>=0.4"]
+dev = ["ruff>=0.4"]
 
 [tool.setuptools]
 include-package-data = false
@@ -48,9 +48,4 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["dart", "benchmarks", "tests"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "-q"
-pythonpath = ["."]  # repo root on sys.path so `pytest` resolves dart/benchmarks/tests imports
+known-first-party = ["dart", "benchmarks"]

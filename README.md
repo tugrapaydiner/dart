@@ -8,7 +8,7 @@
 <p align="center">
   <a href="#decoding-speed">Results</a> ·
   <a href="#verified-drafting">Method</a> ·
-  <a href="docs/reproduce.md">Run &amp; reproduce</a> ·
+  <a href="docs/reproduce.md">Run</a> ·
   <a href="#measurement-notes">Evidence</a>
 </p>
 
@@ -146,13 +146,7 @@ deployment performance. CUDA bfloat16/eager failed a token/EOS comparison and
 is excluded. Learned-policy studies use one training seed; repair and the
 scheduler were slower, and failure-mask training reduced acceptance.
 
-[Protocol](benchmarks/results/v0.2/protocol.json) ·
-[All results](benchmarks/results/v0.2/summary.json) ·
-[Outputs](benchmarks/results/v0.2/correctness.json) ·
-[Raw timings](benchmarks/results/v0.2/timings.json) ·
-[Pilots & failures](benchmarks/results/v0.2/validation-pilots.json)
-
-**[Run locally, train and reproduce the measurements →](docs/reproduce.md)**
+**[Run locally →](docs/reproduce.md)**
 
 ---
 

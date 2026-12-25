@@ -3,8 +3,7 @@
 # The doc's reference pairing is a Gemma-4-class AR target verifying
 # DiffusionGemma drafts.  Model availability changes fast (docs/design.md §4
 # caution) - pin whatever Gemma-family AR checkpoint you can actually
-# pull, keep tokenizer family matched to your remote diffusion server,
-# and run `python -m dart.verification.tests --config <this>` after.
+# pull, keep tokenizer family matched to your remote diffusion server.
 mode: exact
 verifier: block
 
