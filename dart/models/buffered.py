@@ -30,11 +30,12 @@ def _single_thread_fp32():
     return torch.get_num_threads() == 1 and torch.get_float32_matmul_precision() == "highest"
 
 
-def _attention(attn, hidden, cos, sin, mask, live, share_kv_heads):
+def _attention(attn, hidden, cos, sin, mask, live, share_kv_heads, query_mask=None):
     width = hidden.size(1)
-    shape = (1, width, -1, attn.head_dim)
-    query = attn.q_proj(hidden).view(shape).transpose(1, 2)
-    key = attn.k_proj(hidden).view(shape).transpose(1, 2)
+    rows = width if query_mask is None else query_mask.size(-2)
+    x = hidden if query_mask is None else hidden[:, -rows:]
+    query = attn.q_proj(x).view(1, rows, -1, attn.head_dim).transpose(1, 2)
+    key = attn.k_proj(hidden).view(1, width, -1, attn.head_dim).transpose(1, 2)
     keys, values = live[0], live[1]
     projection = attn.v_proj
     dest = values[..., -width:, :].transpose(1, 2).view(width, projection.out_features)
@@ -42,8 +43,10 @@ def _attention(attn, hidden, cos, sin, mask, live, share_kv_heads):
         torch.mm(hidden[0], projection.weight.t(), out=dest)
     else:
         torch.addmm(projection.bias, hidden[0], projection.weight.t(), out=dest)
-    query = query * cos + rotate_half(query) * sin
     torch.add(key * cos, rotate_half(key) * sin, out=keys[..., -width:, :])
+    if query_mask is not None:  # Keep all keys and values for later tokens.
+        cos, sin, mask = cos[..., -rows:, :], sin[..., -rows:, :], query_mask
+    query = query * cos + rotate_half(query) * sin
     if share_kv_heads and attn.num_key_value_groups == 2:
         direct = SimpleNamespace(num_key_value_groups=1, training=attn.training)
         even, _ = eager_attention_forward(direct, query[:, ::2], keys, values, mask, scaling=attn.scaling)
@@ -51,7 +54,7 @@ def _attention(attn, hidden, cos, sin, mask, live, share_kv_heads):
         output = torch.stack((even, odd), dim=3)  # Restore head order without expanding KV.
     else:
         output, _ = eager_attention_forward(attn, query, keys, values, mask, scaling=attn.scaling)
-    return attn.o_proj(output.reshape(1, width, -1))
+    return attn.o_proj(output.reshape(1, rows, -1))
 
 
 def _move_tail(tail, path, aligned):
@@ -130,6 +133,8 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     Set cache_rope=False to recompute the default rotations each call.
     With two queries per KV head, share_kv_heads=False restores KV expansion.
     Set cache_mask=False to rebuild linear and sibling masks on each call.
+    Set compact_prefill=True to run only the last prompt query in the
+    final layer when hidden states are not requested.
     """
 
     execution_backend = "buffered_cpu_graph"
@@ -138,13 +143,16 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     _prepared_limit = 1024
 
     def __init__(self, target: TargetModel, *, cache_rope: bool = True, share_kv_heads: bool = True,
-                 cache_mask: bool = True):
+                 cache_mask: bool = True, compact_prefill: bool = False):
         if type(cache_rope) is not bool:
             raise ValueError("cache_rope must be a boolean")
         if type(share_kv_heads) is not bool:
             raise ValueError("share_kv_heads must be a boolean")
         if type(cache_mask) is not bool:
             raise ValueError("cache_mask must be a boolean")
+        if type(compact_prefill) is not bool:
+            raise ValueError("compact_prefill must be a boolean")
+        self._compact_prefill = compact_prefill
         self._share_kv_heads = share_kv_heads
         self._cache_rope = cache_rope
         self._cache_mask = cache_mask
@@ -177,12 +185,17 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         if self._cache_mask:
             self._causal = self._bias(self._positions[None, -_BLOCK_ROWS:], self._prepared_limit)
         share = self._share_kv_heads and cfg.num_key_value_heads > 1  # A single head already broadcasts.
+        last = len(model.layers) - 1
 
-        def append(hidden, cos, sin, mask, live):
+        def append(hidden, cos, sin, mask, live, final_mask=None):
             cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
             for index, layer in enumerate(model.layers):
                 x = layer.input_layernorm(hidden)
-                hidden = hidden + _attention(layer.self_attn, x, cos, sin, mask, live[index], share)
+                selected = final_mask if index == last else None
+                update = _attention(layer.self_attn, x, cos, sin, mask, live[index], share, selected)
+                if selected is not None:
+                    hidden = hidden[:, -selected.size(-2):]
+                hidden = hidden + update
                 hidden = hidden + layer.mlp(layer.post_attention_layernorm(hidden))
             return model.norm(hidden)
 
@@ -204,14 +217,24 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             expected = layer(expected, attention_mask=mask, past_key_values=cache,
                              position_embeddings=(cos, sin), use_cache=True)
         expected = model.norm(expected)
-        graph = torch.jit.trace(append, (*inputs, live), check_trace=False)
+        extra = (mask.clone(),) if self._compact_prefill else ()
+        graph = torch.jit.trace(append, (*inputs, live, *extra), check_trace=False)
+
+        def cache_matches():
+            rows = (t for layer in live for t in layer)
+            return all(torch.equal(a, b) for a, b in zip(rows, cache.updated, strict=True))
+
         for _ in range(2):
             live[..., 2:, :].fill_(float("nan"))
-            actual = graph(*inputs, live)
-            if not torch.equal(expected, actual) or any(
-                not torch.equal(a, b) for a, b in zip((t for layer in live for t in layer), cache.updated, strict=True)
-            ):
+            actual = graph(*inputs, live, *extra)
+            if not torch.equal(expected, actual) or not cache_matches():
                 raise RuntimeError("CPU append did not match eager layers")
+        if self._compact_prefill:
+            live[..., 2:, :].fill_(float("nan"))
+            actual = graph(*inputs, live, mask[..., -1:, :])
+            if (actual.shape != expected[:, -1:].shape or not cache_matches()
+                    or not torch.allclose(actual, expected[:, -1:], atol=1e-5, rtol=1e-4)):
+                raise RuntimeError("CPU prefill did not match eager layers")
         return graph
 
     @property
@@ -342,7 +365,10 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
                 model = self.model.model
                 hidden = model.embed_tokens(ids)
                 cos, sin = self._rotations(hidden, positions, start if linear else None)
-                hidden = self._graph(hidden, cos, sin, mask, storage[..., :end, :])
+                extra = ()
+                if self._compact_prefill:
+                    extra = (mask[..., -1:, :] if last_logits_only and not self.record_hidden else mask,)
+                hidden = self._graph(hidden, cos, sin, mask, storage[..., :end, :], *extra)
                 rows = hidden[:, -1:] if last_logits_only else hidden
                 scores = self.model.lm_head(rows)[0]
                 if scores.shape != (1 if last_logits_only else size, self.model.config.vocab_size):
