@@ -9,12 +9,15 @@ from statistics import mean
 from unittest.mock import patch
 
 from benchmarks.timing import Method, synchronize, tokens
+from dart.models.buffered import BufferedCpuGraphTarget
 from dart.models.cpu_graph import CpuGraphTarget
 from dart.models.replay import CapacityBuckets, CudaGraphTarget
 from dart.models.target import TargetModel
 from dart.runtime.engine import DartEngine
 from dart.runtime.metrics import output_hash
 from dart.runtime.types import DraftTree, GenerationOutput
+
+_CPU_GRAPHS = (CpuGraphTarget, BufferedCpuGraphTarget)
 
 
 def _observe_prefill(stack, target, stamp):
@@ -32,7 +35,7 @@ def _observe_prefill(stack, target, stamp):
     observers = stack.enter_context(ExitStack())
     observers.callback(target.model.register_forward_pre_hook(before_forward).remove)
     observers.callback(target.model.register_forward_hook(after_forward).remove)
-    if type(target) is CpuGraphTarget:
+    if type(target) in _CPU_GRAPHS:
         forward = target._run_model
 
         @wraps(forward)
@@ -66,12 +69,12 @@ def _verifier_work(stack, target, proposals):
     targets = target.buckets if isinstance(target, CapacityBuckets) else (target,)
     fields = ("verify_target_calls", "verify_input_positions")
     cpu_fields = ("verify_cpu_graph_calls", "verify_cpu_graph_positions", "verify_cpu_fallbacks")
-    if any(type(item) not in (TargetModel, CpuGraphTarget, CudaGraphTarget) for item in targets):
+    if any(type(item) not in (TargetModel, CudaGraphTarget, *_CPU_GRAPHS) for item in targets):
         return dict.fromkeys(fields + cpu_fields), lambda verify, name: verify
     totals = dict.fromkeys(fields, 0) | dict.fromkeys(cpu_fields)
     verifying = False
 
-    if type(target) is CpuGraphTarget:
+    if type(target) in _CPU_GRAPHS:
         fallback = target._replay_fallback
         reasons = {}
         totals.update(verify_cpu_graph_calls=0, verify_cpu_graph_positions=0, verify_cpu_fallbacks=reasons)
