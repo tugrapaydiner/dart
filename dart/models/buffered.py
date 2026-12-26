@@ -30,7 +30,41 @@ def _single_thread_fp32():
     return torch.get_num_threads() == 1 and torch.get_float32_matmul_precision() == "highest"
 
 
-def _attention(attn, hidden, cos, sin, mask, live, share_kv_heads, query_mask=None):
+def _paired_heads(query, keys, values, mask, scale):
+    direct = SimpleNamespace(num_key_value_groups=1, training=False)
+    even, _ = eager_attention_forward(direct, query[:, ::2], keys, values, mask, scaling=scale)
+    odd, _ = eager_attention_forward(direct, query[:, 1::2], keys, values, mask, scaling=scale)
+    return torch.stack((even, odd), dim=3)  # Restore head order without expanding KV.
+
+
+def _prepare_causal_blocks(live, mask, scale):
+    keys, values = live[0], live[1]
+    query = keys.new_zeros((1, 2 * keys.size(1), mask.size(-2), keys.size(-1)))
+
+    def pair(q, k, v, bias):
+        return _paired_heads(q, k, v, bias, scale)
+
+    attend = torch.jit.trace(pair, (query, keys, values, mask), check_trace=False)
+
+    @torch.jit.script
+    def blocks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias: torch.Tensor):
+        n = q.size(2)
+        width = 192
+        if n < 2 * width or k.size(2) != n:
+            return attend(q, k, v, bias)
+        pieces = []
+        start = 0
+        while n - start >= width + 32:  # Keep a small tail in the last block.
+            end = start + width
+            pieces.append(attend(q[:, :, start:end], k[:, :, :end], v[:, :, :end], bias[:, :, start:end, :end]))
+            start = end
+        pieces.append(attend(q[:, :, start:], k, v, bias[:, :, start:]))
+        return torch.cat(pieces, dim=1)
+
+    return blocks
+
+
+def _attention(attn, hidden, cos, sin, mask, live, share_kv_heads, query_mask=None, blocks=None):
     width = hidden.size(1)
     rows = width if query_mask is None else query_mask.size(-2)
     x = hidden if query_mask is None else hidden[:, -rows:]
@@ -47,11 +81,10 @@ def _attention(attn, hidden, cos, sin, mask, live, share_kv_heads, query_mask=No
     if query_mask is not None:  # Keep all keys and values for later tokens.
         cos, sin, mask = cos[..., -rows:, :], sin[..., -rows:, :], query_mask
     query = query * cos + rotate_half(query) * sin
-    if share_kv_heads and attn.num_key_value_groups == 2:
-        direct = SimpleNamespace(num_key_value_groups=1, training=attn.training)
-        even, _ = eager_attention_forward(direct, query[:, ::2], keys, values, mask, scaling=attn.scaling)
-        odd, _ = eager_attention_forward(direct, query[:, 1::2], keys, values, mask, scaling=attn.scaling)
-        output = torch.stack((even, odd), dim=3)  # Restore head order without expanding KV.
+    if blocks is not None:
+        output = blocks(query, keys, values, mask)
+    elif share_kv_heads and attn.num_key_value_groups == 2:
+        output = _paired_heads(query, keys, values, mask, attn.scaling)
     else:
         output, _ = eager_attention_forward(attn, query, keys, values, mask, scaling=attn.scaling)
     return attn.o_proj(output.reshape(1, rows, -1))
@@ -135,6 +168,8 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     Set cache_mask=False to rebuild linear and sibling masks on each call.
     Set compact_prefill=True to run only the last prompt query in the
     final layer when hidden states are not requested.
+    Set causal_blocks=True with paired query heads to skip future keys
+    during fresh prefills of 384 tokens or more.
     """
 
     execution_backend = "buffered_cpu_graph"
@@ -143,7 +178,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     _prepared_limit = 1024
 
     def __init__(self, target: TargetModel, *, cache_rope: bool = True, share_kv_heads: bool = True,
-                 cache_mask: bool = True, compact_prefill: bool = False):
+                 cache_mask: bool = True, compact_prefill: bool = False, causal_blocks: bool = False):
         if type(cache_rope) is not bool:
             raise ValueError("cache_rope must be a boolean")
         if type(share_kv_heads) is not bool:
@@ -152,6 +187,9 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             raise ValueError("cache_mask must be a boolean")
         if type(compact_prefill) is not bool:
             raise ValueError("compact_prefill must be a boolean")
+        if type(causal_blocks) is not bool:
+            raise ValueError("causal_blocks must be a boolean")
+        self._causal_blocks = causal_blocks
         self._compact_prefill = compact_prefill
         self._share_kv_heads = share_kv_heads
         self._cache_rope = cache_rope
@@ -192,7 +230,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             for index, layer in enumerate(model.layers):
                 x = layer.input_layernorm(hidden)
                 selected = final_mask if index == last else None
-                update = _attention(layer.self_attn, x, cos, sin, mask, live[index], share, selected)
+                update = _attention(layer.self_attn, x, cos, sin, mask, live[index], share, selected, blocks)
                 if selected is not None:
                     hidden = hidden[:, -selected.size(-2):]
                 hidden = hidden + update
@@ -203,6 +241,13 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         hidden = model.embed_tokens(positions % cfg.vocab_size)
         inputs = (hidden, *model.rotary_emb(hidden, positions), self._bias(positions, 4))
         live = self._allocate(5).zero_()[..., :4, :]
+        blocks = None
+        if self._causal_blocks:
+            scale = model.layers[0].self_attn.scaling
+            if not share or any(layer.self_attn.num_key_value_groups != 2 or layer.self_attn.scaling != scale
+                                for layer in model.layers):
+                raise ValueError("causal_blocks requires shared query pairs with the same scale")
+            blocks = _prepare_causal_blocks(live[0], inputs[-1], scale)
         before = tuple(t[..., :2, :].clone() for layer in live for t in layer)
         cache = _LayerCache(before)
         expected, cos, sin, mask = inputs
@@ -355,6 +400,8 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             start = state.seq_len
             end = start + size
             positions = kwargs.get("position_ids")
+            if self._causal_blocks and size > _BLOCK_ROWS and positions is not None:
+                raise ValueError("causal_blocks requires linear prefill")
             if end > state.cache._limit and (positions is None or positions.max().item() >= state.cache._limit):
                 raise ValueError("block exceeds the request context limit")
             try:
