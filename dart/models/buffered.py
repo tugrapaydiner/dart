@@ -23,6 +23,8 @@ from dart.models.target import (
 )
 
 _BLOCK_ROWS = 16
+_PREFILL_ROWS = 192
+_MIN_EDGE = 32
 _ROTARY_FORWARD = LlamaRotaryEmbedding.forward
 
 
@@ -47,18 +49,24 @@ def _prepare_causal_blocks(live, mask, scale):
     attend = torch.jit.trace(pair, (query, keys, values, mask), check_trace=False)
 
     @torch.jit.script
-    def blocks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias: torch.Tensor):
+    def blocks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias: torch.Tensor,
+               width: int = _PREFILL_ROWS, edge: int = _MIN_EDGE):
         n = q.size(2)
-        width = 192
-        if n < 2 * width or k.size(2) != n:
+        if n < 2 * width:
             return attend(q, k, v, bias)
+        prefix = k.size(2) - n
+        end = width - prefix % width  # Align the cuts with the cached keys.
+        if end < edge:
+            end += width
         pieces = []
         start = 0
-        while n - start >= width + 32:  # Keep a small tail in the last block.
-            end = start + width
-            pieces.append(attend(q[:, :, start:end], k[:, :, :end], v[:, :, :end], bias[:, :, start:end, :end]))
+        while end + edge <= n:
+            limit = prefix + end
+            mask = bias[:, :, start - end:, -limit:]  # Same triangle at every cut.
+            pieces.append(attend(q[:, :, start:end], k[:, :, :limit], v[:, :, :limit], mask))
             start = end
-        pieces.append(attend(q[:, :, start:], k, v, bias[:, :, start:]))
+            end += width
+        pieces.append(attend(q[:, :, start:], k, v, bias[:, :, start - n:]))
         return torch.cat(pieces, dim=1)
 
     return blocks
@@ -169,7 +177,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     Set compact_prefill=True to run only the last prompt query in the
     final layer when hidden states are not requested.
     Set causal_blocks=True with paired query heads to skip future keys
-    during fresh prefills of 384 tokens or more.
+    when processing 384 or more new prompt tokens, including cached suffixes.
     """
 
     execution_backend = "buffered_cpu_graph"
@@ -408,7 +416,11 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
                 linear = positions is None
                 if linear:
                     positions = self._positions[None, start:end]
-                    mask = self._linear_mask(positions, end)
+                    queries = positions
+                    if self._causal_blocks and size >= 2 * _PREFILL_ROWS and not self.record_hidden:
+                        band = _PREFILL_ROWS + _MIN_EDGE - 1  # Largest block after folding a short edge.
+                        queries = positions[:, -band:]
+                    mask = self._linear_mask(queries, end)
                 model = self.model.model
                 hidden = model.embed_tokens(ids)
                 cos, sin = self._rotations(hidden, positions, start if linear else None)
