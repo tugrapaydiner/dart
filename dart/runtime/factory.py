@@ -276,98 +276,69 @@ def decode_defaults(cfg: dict):
     return DecodeConfig(**kw) if kw else None
 
 
+def _build_scheduler(spec, lanes):
+    keys = (
+        "long_context_threshold", "min_lane_acceptance", "mtp_acceptance_gate", "ewma_alpha",
+        "draft_len", "canvas_len", "denoise_steps", "memory_penalty", "max_gpu_kv_gb",
+        "max_rejection_rate", "entropy_gate_threshold", "entropy_gate_factor",
+    )
+    config = SchedulerConfig(available_lanes=list(lanes), **{k: spec[k] for k in keys if k in spec})
+    kind = spec.get("type")
+    if kind in ("contextual_bandit", "bandit"):
+        return BanditScheduler(config)
+    if kind not in ("time", "cost_table"):
+        return HeuristicScheduler(config)
+
+    timing = ("retry_interval", "warmup_rounds", "min_time_saving", "max_probe_rounds")
+    options = {k: spec[k] for k in timing if k in spec}
+    if kind == "time":
+        return TimeScheduler(config, **options)
+    for key in ("draft_lengths", "verifiers"):
+        if key in spec:
+            value = spec[key]
+            options[key] = tuple(value) if isinstance(value, list) else value  # YAML gives lists.
+    return CostTableScheduler(config, **options)
+
+
+def _own(resource, cleanup):
+    close = getattr(resource, "close", None)
+    if close is not None:
+        cleanup.callback(close)
+    return resource
+
+
 def build_engine(cfg: dict):
     threads = cfg.get("threads")
     if threads is not None:
         if type(threads) is not int or threads < 1:
             raise ValueError("threads must be an integer >= 1")
         torch.set_num_threads(threads)  # Applies to the whole process.
-    with ExitStack() as cleanup:
-        target = build_target(cfg["target"])
-        close = getattr(target, "close", None)
-        if close is not None:
-            cleanup.callback(close)
-        engine = _engine_for_target(cfg, target, cleanup)
-        cleanup.pop_all()  # The completed engine takes ownership.
-        return engine
 
-
-def _owned_lane(name, spec, target, cleanup):
-    lane = build_lane(name, spec or {}, target)
-    close = getattr(lane, "close", None)
-    if close is not None:
-        cleanup.callback(close)
-    return lane
-
-
-def _engine_for_target(cfg, target, cleanup):
     from dart.runtime.engine import DartEngine
 
-    defaults = decode_defaults(cfg)
-    lane_specs: dict = cfg.get("lanes", {})
-    if isinstance(lane_specs, list):  # allow simple list form from the doc
-        lane_specs = {name: {} for name in lane_specs}
+    with ExitStack() as cleanup:
+        target = _own(build_target(cfg["target"]), cleanup)
+        defaults = decode_defaults(cfg)
+        specs = cfg.get("lanes") or {}
+        if isinstance(specs, list):
+            specs = dict.fromkeys(specs)
+        lanes = {name: _own(build_lane(name, spec or {}, target), cleanup) for name, spec in specs.items()}
 
-    if not lane_specs:
-        return DartEngine(
-            target, verifier=cfg.get("verifier", "block"),
-            default_decode_config=defaults, owns_target=True, owns_drafters=True,
+        drafter = scheduler = None
+        if len(lanes) == 1 and not cfg.get("scheduler"):
+            drafter = next(iter(lanes.values()))
+            lanes = None
+        elif lanes:
+            lanes.setdefault("target_only", NullDrafter())
+            scheduler = _build_scheduler(cfg.get("scheduler") or {}, lanes)
+
+        engine = DartEngine(
+            target, drafter=drafter, lanes=lanes or None, scheduler=scheduler,
+            verifier=cfg.get("verifier", "block"), default_decode_config=defaults,
+            owns_target=True, owns_drafters=True,
         )
-
-    if len(lane_specs) == 1 and not cfg.get("scheduler"):
-        name, spec = next(iter(lane_specs.items()))
-        return DartEngine(
-            target, drafter=_owned_lane(name, spec, target, cleanup),
-            verifier=cfg.get("verifier", "block"),
-            default_decode_config=defaults, owns_target=True, owns_drafters=True,
-        )
-
-    lanes = {
-        name: _owned_lane(name, spec, target, cleanup)
-        for name, spec in lane_specs.items()
-    }
-    lanes.setdefault("target_only", NullDrafter())
-    sched_cfg = cfg.get("scheduler", {}) or {}
-    sched_type = sched_cfg.get("type", "heuristic")
-    sched_cls = (
-        BanditScheduler if sched_type in ("contextual_bandit", "bandit")
-        else TimeScheduler if sched_type == "time"
-        else CostTableScheduler if sched_type == "cost_table"
-        else HeuristicScheduler
-    )
-    timing_options = {
-        key: sched_cfg[key] for key in ("retry_interval", "warmup_rounds", "min_time_saving", "max_probe_rounds")
-        if key in sched_cfg
-    } if sched_cls in (TimeScheduler, CostTableScheduler) else {}
-    if sched_cls is CostTableScheduler:
-        for key in ("draft_lengths", "verifiers"):
-            if key in sched_cfg:
-                value = sched_cfg[key]
-                timing_options[key] = tuple(value) if isinstance(value, list) else value  # YAML gives lists.
-    scheduler = sched_cls(
-        SchedulerConfig(
-            available_lanes=list(lanes),
-            long_context_threshold=sched_cfg.get("long_context_threshold", 128_000),
-            min_lane_acceptance=sched_cfg.get("min_lane_acceptance", 0.30),
-            mtp_acceptance_gate=sched_cfg.get("mtp_acceptance_gate", 0.65),
-            ewma_alpha=sched_cfg.get("ewma_alpha", 0.2),
-            draft_len=sched_cfg.get("draft_len", 4),
-            canvas_len=sched_cfg.get("canvas_len", 32),
-            denoise_steps=sched_cfg.get("denoise_steps", 8),
-            memory_penalty=sched_cfg.get("memory_penalty", 0.0),
-            max_gpu_kv_gb=sched_cfg.get("max_gpu_kv_gb", float("inf")),
-            max_rejection_rate=sched_cfg.get("max_rejection_rate", 1.0),
-            entropy_gate_threshold=sched_cfg.get(
-                "entropy_gate_threshold", float("inf")
-            ),
-            entropy_gate_factor=sched_cfg.get("entropy_gate_factor", 0.5),
-        ),
-        **timing_options,
-    )
-    return DartEngine(
-        target, lanes=lanes, scheduler=scheduler, verifier=cfg.get("verifier", "block"),
-        default_decode_config=defaults, owns_target=True, owns_drafters=True,
-    )
+        cleanup.pop_all()  # The completed engine takes ownership.
+        return engine
 
 
 def engine_from_yaml(path: str):
