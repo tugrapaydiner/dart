@@ -129,7 +129,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     One-thread FP32 uses a position table for 16- and 64-wide heads.
     Set cache_rope=False to recompute the default rotations each call.
     With two queries per KV head, share_kv_heads=False restores KV expansion.
-    Set cache_mask=False to rebuild the causal mask for each short block.
+    Set cache_mask=False to build each linear mask from position comparisons.
     """
 
     execution_backend = "buffered_cpu_graph"
@@ -227,10 +227,14 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             raise ValueError("CPU append requires native cache updates")
 
     def _linear_mask(self, positions, end):
+        if self._causal is None:
+            return self._bias(positions, end)
         width = positions.size(1)
-        if self._causal is not None and width <= _BLOCK_ROWS:
+        if width <= _BLOCK_ROWS:
             return self._causal[..., -width:, -end:]  # The last query sees every live key.
-        return self._bias(positions, end)
+        mask = torch.full((1, 1, width, end), torch.finfo(torch.float32).min,
+                          dtype=torch.float32, device=positions.device)
+        return mask.triu_(end - width + 1)  # Block only future keys.
 
     def _rotations(self, hidden, positions, start):
         rotary = self.model.model.rotary_emb
