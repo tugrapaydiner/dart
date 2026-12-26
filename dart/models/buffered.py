@@ -261,18 +261,25 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             parents = tree[1]
             if state.seq_len != keep_len + len(parents) or type(path) not in (list, tuple):
                 raise ValueError("invalid tree tail")
-            previous = -1
+            previous, aligned = -1, 0
             for node in path:
                 if type(node) is not int or not 0 <= node < len(parents) or parents[node] != previous:
                     raise ValueError("path must follow tree parents")
+                if node == aligned:  # Parents always come before their children.
+                    aligned += 1
                 previous = node
             end = keep_len + len(path)
             self._check_context_length(end)
             try:
-                if previous != len(path) - 1:  # A contiguous path is already in place.
+                if aligned < len(path):
                     tail = storage[..., keep_len:state.seq_len, :]
-                    offsets = torch.tensor(path, dtype=torch.long, device="cpu")
-                    tail[..., :len(path), :].copy_(tail.index_select(-2, offsets))
+                    first, width = path[aligned], len(path) - aligned
+                    if first >= len(path) and previous - first + 1 == width:
+                        rows = tail.narrow(-2, first, width)  # One disjoint run can move directly.
+                    else:
+                        offsets = torch.tensor(path[aligned:], dtype=torch.long, device="cpu")
+                        rows = tail.index_select(-2, offsets)
+                    tail.narrow(-2, aligned, width).copy_(rows)
                 state.cache.publish(end)
             except BaseException:
                 state._failed = True
