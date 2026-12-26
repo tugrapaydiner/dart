@@ -46,6 +46,11 @@ def build_target(spec: dict) -> TargetModel:
     cpu_graph = execution in ("cpu_graph", "buffered_cpu_graph")
     if not cpu_graph and execution not in ("eager", "static", "cuda_graph"):
         raise ValueError("target execution must be eager, cpu_graph, buffered_cpu_graph, static or cuda_graph")
+    compact_prefill = spec.get("compact_prefill", False)
+    if type(compact_prefill) is not bool:
+        raise ValueError("compact_prefill must be a boolean")
+    if compact_prefill and execution != "buffered_cpu_graph":
+        raise ValueError("compact_prefill requires buffered_cpu_graph execution")
     capture_predictions = spec.get("capture_predictions", False)
     if type(capture_predictions) is not bool:
         raise ValueError("capture_predictions must be a boolean")
@@ -65,7 +70,7 @@ def build_target(spec: dict) -> TargetModel:
         if execution == "buffered_cpu_graph":
             from dart.models.buffered import BufferedCpuGraphTarget
 
-            return BufferedCpuGraphTarget(_build_target(spec))
+            return BufferedCpuGraphTarget(_build_target(spec), compact_prefill=compact_prefill)
         from dart.models.cpu_graph import CpuGraphTarget
 
         return CpuGraphTarget(_build_target(spec))
