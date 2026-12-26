@@ -25,6 +25,7 @@ import time
 import uuid
 from collections.abc import Iterable
 from contextlib import ExitStack, closing
+from dataclasses import replace
 from functools import partial
 from inspect import Parameter, getattr_static, signature, unwrap
 from itertools import islice
@@ -504,6 +505,9 @@ class DartEngine:
             finish = getattr(drafter, "finish_request", None)
             if finish is not None:
                 cleanup.callback(finish)
+        node_limit = getattr(target, "max_tree_nodes", None)
+        if node_limit is not None and config.max_tree_nodes > node_limit:
+            config = replace(config, max_tree_nodes=node_limit)  # Keep the caller's settings intact.
         tree_nodes = config.max_tree_nodes if self.verifier_name == "tree" or self.scheduler is not None else 0
         if prefix is None:
             state, logits = prefill_for_generation(target, prompt, config.max_new_tokens, max_tree_nodes=tree_nodes)

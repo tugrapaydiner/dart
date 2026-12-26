@@ -15,6 +15,8 @@ from dart.models.cpu_graph import CpuGraphTarget, _LayerCache
 from dart.models.replay import ReplayCache
 from dart.models.target import _DYNAMIC_CACHE_UPDATE, _DYNAMIC_LAYER_UPDATE, TargetState
 
+_BLOCK_ROWS = 16
+
 
 def _attention(attn, hidden, cos, sin, mask, live):
     width = hidden.size(1)
@@ -76,6 +78,8 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     """
 
     execution_backend = "buffered_cpu_graph"
+    max_block_tokens = _BLOCK_ROWS
+    max_tree_nodes = _BLOCK_ROWS - 1  # One row holds the pending token.
     _prepared_limit = 1024
 
     def _allocate(self, capacity):
@@ -88,7 +92,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         model = self.model.model
         cfg = self.model.config
         self._prepared_limit = len(self._positions)
-        self.capacity = self._prepared_limit + 15  # Parallel branches can exceed logical depth.
+        self.capacity = self._prepared_limit + self.max_tree_nodes  # Branches can exceed logical depth.
         self._shape = torch.Size((self._depth, 2, 1, cfg.num_key_value_heads, self.capacity, cfg.head_dim))
         if self._shape.numel() * 4 > 256 * 1024**2:
             raise ValueError("CPU cache exceeds 256 MiB")
@@ -149,7 +153,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             limit, capacity = self._prepared_limit, self.capacity
             if max_new_tokens is not None:
                 limit = ids.size(1) + max(0, max_new_tokens - 1)  # The final output stays pending.
-                extra = max(0, min(15, max_tree_nodes) - 1) if max_new_tokens >= 3 else 0
+                extra = max(0, min(self.max_tree_nodes, max_tree_nodes) - 1) if max_new_tokens >= 3 else 0
                 capacity = limit + extra  # One node already fits on the accepted path.
             state = TargetState(_CpuCache(self._allocate(capacity), 0, self._owner))
             state.cache.bind(state, limit)
@@ -167,7 +171,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     def _replay_fallback(self, state, size, mask, *, last_logits_only=False):
         if state is None or type(state.cache) is not _CpuCache:
             return "cache"
-        if size > 16 and not last_logits_only:
+        if size > _BLOCK_ROWS and not last_logits_only:
             return "width"
         if state.seq_len + size > state.cache._capacity:
             return "context"
@@ -243,7 +247,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         with self._lock:
             self._storage(state)
             keep = state.seq_len + len(pending)
-            if len(pending) + len(tree_tokens) > 16:
+            if len(pending) + len(tree_tokens) > _BLOCK_ROWS:
                 raise ValueError("unsupported buffered CPU block: width")
             parents = tuple(parent)
             scores = super().forward_tree(state, pending, tree_tokens, parents)
