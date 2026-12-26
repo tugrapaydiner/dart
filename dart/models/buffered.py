@@ -6,23 +6,32 @@ import weakref
 
 import torch
 from transformers.cache_utils import DynamicCache, DynamicLayer
+from transformers.models.llama.modeling_llama import (
+    eager_attention_forward,
+    rotate_half,
+)
 
 from dart.models.cpu_graph import CpuGraphTarget, _LayerCache
 from dart.models.replay import ReplayCache
-from dart.models.target import _DYNAMIC_CACHE_UPDATE, _DYNAMIC_LAYER_UPDATE
+from dart.models.target import _DYNAMIC_CACHE_UPDATE, _DYNAMIC_LAYER_UPDATE, TargetState
 
 
-class _Append:
-    def __init__(self, live):
-        self.live = live
-
-    def update(self, keys, values, layer_idx, *args, **kwargs):
-        key = self.live[layer_idx, 0]
-        value = self.live[layer_idx, 1]
-        width = keys.size(-2)
-        key[..., -width:, :].copy_(keys)
-        value[..., -width:, :].copy_(values)
-        return key, value
+def _attention(attn, hidden, cos, sin, mask, live):
+    width = hidden.size(1)
+    shape = (1, width, -1, attn.head_dim)
+    query = attn.q_proj(hidden).view(shape).transpose(1, 2)
+    key = attn.k_proj(hidden).view(shape).transpose(1, 2)
+    keys, values = live[0], live[1]
+    projection = attn.v_proj
+    dest = values[..., -width:, :].transpose(1, 2).view(width, projection.out_features)
+    if projection.bias is None:
+        torch.mm(hidden[0], projection.weight.t(), out=dest)
+    else:
+        torch.addmm(projection.bias, hidden[0], projection.weight.t(), out=dest)
+    query = query * cos + rotate_half(query) * sin
+    torch.add(key * cos, rotate_half(key) * sin, out=keys[..., -width:, :])
+    output, _ = eager_attention_forward(attn, query, keys, values, mask, scaling=attn.scaling)
+    return attn.o_proj(output.reshape(1, width, -1))
 
 
 class _CpuCache(ReplayCache):
@@ -31,6 +40,14 @@ class _CpuCache(ReplayCache):
         self._valid_length = self.length
         self._state = weakref.ref(state)
         self._allocation = self._buffer.tensor.data_ptr()
+        self._buffer.exposed = False
+
+    @ReplayCache.storage.getter
+    @torch.inference_mode()
+    def storage(self):
+        if not self._buffer.exposed:
+            self._buffer.tensor[..., self._valid_length:, :].zero_()  # Hide unused memory on first access.
+        return super().storage
 
     def publish(self, length):
         self._valid_length = self.length = length
@@ -41,7 +58,7 @@ class _CpuCache(ReplayCache):
             raise ValueError("cache belongs to another request or target")
         tensor = self._buffer.tensor
         if (type(tensor) is not torch.Tensor or tensor.shape != shape or tensor.device.type != "cpu"
-                or tensor.dtype != torch.float32 or not tensor.is_contiguous()
+                or tensor.dtype != torch.float32 or not tensor.transpose(-3, -2).is_contiguous()
                 or tensor.data_ptr() != self._allocation or type(self.length) is not int
                 or self.length != self._valid_length or not 0 <= self.length <= shape[-2]):
             raise ValueError("invalid CPU cache storage")
@@ -58,6 +75,11 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     execution_backend = "buffered_cpu_graph"
     _prepared_limit = 1024
 
+    def _allocate(self, capacity):
+        layers, _, _, heads, _, dim = self._shape
+        storage = torch.empty((layers, 2, 1, capacity, heads, dim), device="cpu", dtype=torch.float32)
+        return storage.transpose(-3, -2)  # Each token's value projection writes one contiguous row.
+
     def _prepare(self):
         self._owner = object()
         model = self.model.model
@@ -68,22 +90,25 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         if self._shape.numel() * 4 > 256 * 1024**2:
             raise ValueError("CPU cache exceeds 256 MiB")
 
-        def layers(hidden, cos, sin, mask, cache):
-            for layer in model.layers:
-                hidden = layer(hidden, attention_mask=mask, past_key_values=cache,
-                               position_embeddings=(cos, sin), use_cache=True)
+        def append(hidden, cos, sin, mask, live):
+            cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+            for index, layer in enumerate(model.layers):
+                x = layer.input_layernorm(hidden)
+                hidden = hidden + _attention(layer.self_attn, x, cos, sin, mask, live[index])
+                hidden = hidden + layer.mlp(layer.post_attention_layernorm(hidden))
             return model.norm(hidden)
 
-        def append(hidden, cos, sin, mask, live):
-            return layers(hidden, cos, sin, mask, _Append(live))
-
         positions = self._positions[None, 2:4]
-        hidden = model.embed_tokens(torch.zeros_like(positions))
+        hidden = model.embed_tokens(positions % cfg.vocab_size)
         inputs = (hidden, *model.rotary_emb(hidden, positions), self._bias(positions, 4))
-        live = hidden.new_zeros((*self._shape[:-2], 5, cfg.head_dim))[..., :4, :]
+        live = self._allocate(5).zero_()[..., :4, :]
         before = tuple(t[..., :2, :].clone() for layer in live for t in layer)
         cache = _LayerCache(before)
-        expected = layers(*inputs, cache)
+        expected, cos, sin, mask = inputs
+        for layer in model.layers:
+            expected = layer(expected, attention_mask=mask, past_key_values=cache,
+                             position_embeddings=(cos, sin), use_cache=True)
+        expected = model.norm(expected)
         graph = torch.jit.trace(append, (*inputs, live), check_trace=False)
         for _ in range(2):
             live[..., 2:, :].fill_(float("nan"))
@@ -113,10 +138,12 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         if cache is not None:
             raise ValueError("buffered CPU prefill requires a fresh cache")
         with self._lock:
-            state, scores = super().prefill(prompt_ids)
-            state.cache = _CpuCache.from_dynamic(state.cache, self.capacity, self._owner)
+            ids = self._ids(prompt_ids)
+            self.validate_generation(ids.size(1), 0)
+            state = TargetState(_CpuCache(self._allocate(self.capacity), 0, self._owner))
             state.cache.bind(state)
-            return state, scores
+            scores = self._run_model(state, input_ids=ids, last_logits_only=True)
+            return state, scores[-1]
 
     def _storage(self, state):
         state._check_usable()
@@ -125,11 +152,9 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         return state.cache.checked(state, self._owner, self._shape)
 
     def _replay_fallback(self, state, size, mask, *, last_logits_only=False):
-        if last_logits_only:
-            return "last_logits_only"
         if state is None or type(state.cache) is not _CpuCache:
             return "cache"
-        if size > 16:
+        if size > 16 and not last_logits_only:
             return "width"
         if state.seq_len + size > self.capacity:
             return "context"
@@ -144,17 +169,15 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         return super()._run_model(None, input_ids=ids)
 
     def _forward(self, state, input_ids, *, last_logits_only=False):
-        if last_logits_only:
-            return super()._forward(state, input_ids, last_logits_only=True)
         with self._lock:
             state._check_usable()
             if not input_ids.size(1):
                 raise ValueError("token block must contain at least one token")
             self._check_context_length(state.seq_len + input_ids.size(1))
-            return self._run_model(state, input_ids=input_ids)
+            return self._run_model(state, input_ids=input_ids, last_logits_only=last_logits_only)
 
     def _run_model(self, state, *, last_logits_only=False, **kwargs):
-        if last_logits_only or state is None:
+        if state is None:
             return super()._run_model(state, last_logits_only=last_logits_only, **kwargs)
         with self._lock:
             self._check_ready()
@@ -164,7 +187,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             ids = kwargs["input_ids"]
             mask = kwargs.get("attention_mask")
             size = ids.size(1)
-            reason = self._replay_fallback(state, size, mask)
+            reason = self._replay_fallback(state, size, mask, last_logits_only=last_logits_only)
             if reason is not None:
                 raise ValueError(f"unsupported buffered CPU block: {reason}")
             start = state.seq_len
@@ -178,8 +201,9 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
                 hidden = model.embed_tokens(ids)
                 cos, sin = model.rotary_emb(hidden, positions)
                 hidden = self._graph(hidden, cos, sin, mask, storage[..., :end, :])
-                scores = self.model.lm_head(hidden)[0]
-                if scores.shape != (size, self.model.config.vocab_size):
+                rows = hidden[:, -1:] if last_logits_only else hidden
+                scores = self.model.lm_head(rows)[0]
+                if scores.shape != (1 if last_logits_only else size, self.model.config.vocab_size):
                     raise RuntimeError("unexpected CPU score shape")
                 if self.record_hidden:
                     self.last_hidden_block = hidden[0].detach()
