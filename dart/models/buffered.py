@@ -7,15 +7,26 @@ import weakref
 import torch
 from transformers.cache_utils import DynamicCache, DynamicLayer
 from transformers.models.llama.modeling_llama import (
+    LlamaRotaryEmbedding,
     eager_attention_forward,
     rotate_half,
 )
 
 from dart.models.cpu_graph import CpuGraphTarget, _LayerCache
 from dart.models.replay import ReplayCache
-from dart.models.target import _DYNAMIC_CACHE_UPDATE, _DYNAMIC_LAYER_UPDATE, TargetState
+from dart.models.target import (
+    _DYNAMIC_CACHE_UPDATE,
+    _DYNAMIC_LAYER_UPDATE,
+    TargetModel,
+    TargetState,
+)
 
 _BLOCK_ROWS = 16
+_ROTARY_FORWARD = LlamaRotaryEmbedding.forward
+
+
+def _single_thread_fp32():
+    return torch.get_num_threads() == 1 and torch.get_float32_matmul_precision() == "highest"
 
 
 def _attention(attn, hidden, cos, sin, mask, live):
@@ -75,12 +86,26 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
 
     Accepts fresh prefills, up to 1024 logical positions and blocks of at
     most 16 rows. Commit or discard a packed tree before appending again.
+    One-thread FP32 uses a position table for 16- and 64-wide heads.
+    Set cache_rope=False to recompute the default rotations each call.
     """
 
     execution_backend = "buffered_cpu_graph"
     max_block_tokens = _BLOCK_ROWS
     max_tree_nodes = _BLOCK_ROWS - 1  # One row holds the pending token.
     _prepared_limit = 1024
+
+    def __init__(self, target: TargetModel, *, cache_rope: bool = True):
+        if type(cache_rope) is not bool:
+            raise ValueError("cache_rope must be a boolean")
+        self._cache_rope = cache_rope
+        self._rope = None
+        super().__init__(target)
+
+    def close(self):
+        with self._lock:
+            self._rope = None
+            super().close()
 
     def _allocate(self, capacity):
         layers, _, _, heads, _, dim = self._shape
@@ -112,6 +137,13 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         before = tuple(t[..., :2, :].clone() for layer in live for t in layer)
         cache = _LayerCache(before)
         expected, cos, sin, mask = inputs
+        rotary = model.rotary_emb
+        if (self._cache_rope and _single_thread_fp32() and type(rotary) is LlamaRotaryEmbedding
+                and type(rotary).forward is _ROTARY_FORWARD and rotary.rope_type == "default"
+                and type(rotary.attention_scaling) in (float, int) and cfg.head_dim in (16, 64)):
+            c, s = rotary(hidden, self._positions[None])
+            if torch.equal(c[:, 2:4], cos) and torch.equal(s[:, 2:4], sin):
+                self._rope = (c, s, rotary.inv_freq.clone(), self._positions.clone())
         for layer in model.layers:
             expected = layer(expected, attention_mask=mask, past_key_values=cache,
                              position_embeddings=(cos, sin), use_cache=True)
@@ -139,6 +171,18 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         super()._check_ready()
         if DynamicCache.update is not _DYNAMIC_CACHE_UPDATE or DynamicLayer.update is not _DYNAMIC_LAYER_UPDATE:
             raise ValueError("CPU append requires native cache updates")
+
+    def _rotations(self, hidden, positions, start):
+        rotary = self.model.model.rotary_emb
+        if self._rope is None or not _single_thread_fp32():
+            return rotary(hidden, positions)
+        cos, sin, frequencies, offsets = self._rope
+        if not torch.equal(rotary.inv_freq, frequencies) or not torch.equal(self._positions, offsets):
+            raise ValueError("rotary inputs changed. Prepare a new CPU graph")
+        if start is None:  # Packed siblings can share a position.
+            return cos.index_select(1, positions[0]), sin.index_select(1, positions[0])
+        end = start + hidden.size(1)
+        return cos[:, start:end], sin[:, start:end]
 
     def _cache_bounds(self, prompt_len, max_new_tokens, max_tree_nodes):
         if max_new_tokens is None:
@@ -216,12 +260,13 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             if end > state.cache._limit and (positions is None or positions.max().item() >= state.cache._limit):
                 raise ValueError("block exceeds the request context limit")
             try:
-                if positions is None:
+                linear = positions is None
+                if linear:
                     positions = self._positions[None, start:end]
                     mask = self._bias(positions, end)
                 model = self.model.model
                 hidden = model.embed_tokens(ids)
-                cos, sin = model.rotary_emb(hidden, positions)
+                cos, sin = self._rotations(hidden, positions, start if linear else None)
                 hidden = self._graph(hidden, cos, sin, mask, storage[..., :end, :])
                 rows = hidden[:, -1:] if last_logits_only else hidden
                 scores = self.model.lm_head(rows)[0]
