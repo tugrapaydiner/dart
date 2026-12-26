@@ -302,6 +302,9 @@ class TargetModel:
             self.last_hidden_block = None
             raise
 
+    def _tree_mask(self, parents, prefix_len):
+        return tree_mask(parents, prefix_len, device=self.device, dtype=self.dtype)
+
     @torch.inference_mode()
     def forward_tree(
         self,
@@ -343,7 +346,7 @@ class TargetModel:
         mask_parents = [i - 1 for i in range(p_len)] + [
             p_len - 1 if p < 0 else p_len + p for p in parent
         ]  # The pending block is the common ancestor chain.
-        mask = tree_mask(mask_parents, base_len, device=self.device, dtype=self.dtype).view(1, 1, q_len, kv_len)
+        mask = self._tree_mask(mask_parents, base_len).view(1, 1, q_len, kv_len)
 
         positions = list(range(base_len, base_len + p_len)) + [
             base_len + p_len + d for d in depths

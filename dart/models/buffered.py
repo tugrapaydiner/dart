@@ -129,7 +129,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     One-thread FP32 uses a position table for 16- and 64-wide heads.
     Set cache_rope=False to recompute the default rotations each call.
     With two queries per KV head, share_kv_heads=False restores KV expansion.
-    Set cache_mask=False to build each linear mask from position comparisons.
+    Set cache_mask=False to rebuild linear and sibling masks on each call.
     """
 
     execution_backend = "buffered_cpu_graph"
@@ -149,6 +149,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         self._cache_rope = cache_rope
         self._cache_mask = cache_mask
         self._causal = None
+        self._fan = None
         self._rope = None
         super().__init__(target)
 
@@ -156,6 +157,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         with self._lock:
             self._rope = None
             self._causal = None
+            self._fan = None
             super().close()
 
     def _allocate(self, capacity):
@@ -235,6 +237,15 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         mask = torch.full((1, 1, width, end), torch.finfo(torch.float32).min,
                           dtype=torch.float32, device=positions.device)
         return mask.triu_(end - width + 1)  # Block only future keys.
+
+    def _tree_mask(self, parents, prefix_len):
+        width = len(parents)
+        if not self._cache_mask or width < 3 or any(parents[1:]):
+            return super()._tree_mask(parents, prefix_len)
+        base = self._prepared_limit - 2  # The pending token and all siblings use two positions.
+        if self._fan is None:
+            self._fan = super()._tree_mask([-1] + [0] * (_BLOCK_ROWS - 1), base)
+        return self._fan[:width, base - prefix_len:base + width]
 
     def _rotations(self, hidden, positions, start):
         rotary = self.model.model.rotary_emb
