@@ -73,6 +73,10 @@ def _parser() -> argparse.ArgumentParser:
     calibrate.add_argument("--block-accepts", type=int, choices=range(9), metavar="N",
                            help="match up to N tokens per block, 0-8 (default: 0 for reject, 1 otherwise)")
     for command in (check, bench):
+        command.add_argument("--compact-prefill", action="store_true",
+                             help="use only the last prompt query in the final layer with --execution buffered_cpu_graph")
+        command.add_argument("--causal-blocks", action="store_true",
+                             help="skip future keys on long prompts with --execution buffered_cpu_graph")
         command.add_argument("--policy", choices=("fixed", "time", "cost_table", "adaptive_lookup"),
                              help="model policy (default: fixed); cost_table tries block/tree drafts")
         command.add_argument("--lookup-costs", metavar="FILE",
@@ -168,7 +172,8 @@ def _run(args) -> int:
         raise FileExistsError(f"timing output already exists: {timing_output}")
     costs = _read_lookup_costs(args.lookup_costs) if args.lookup_costs is not None else None
     config = supra_config(args.model, args.device, native_rms_norm=args.native_rms_norm, policy=policy,
-                          lookup_costs=costs, execution=args.execution)
+                          lookup_costs=costs, execution=args.execution, compact_prefill=args.compact_prefill,
+                          causal_blocks=args.causal_blocks)
 
     def progress(done, total):
         if done % 8 == 0 or done == total:
@@ -281,6 +286,9 @@ def main(argv: list[str] | None = None) -> int:
             from benchmarks.lookup_calibration import run
 
             return run(args)
+        if (args.command in ("check", "bench") and (args.compact_prefill or args.causal_blocks)
+                and args.execution != "buffered_cpu_graph"):
+            raise ValueError("--compact-prefill and --causal-blocks require --execution buffered_cpu_graph")
         if args.command == "check" and args.synthetic and args.policy is not None:
             raise ValueError("--policy requires --model")
         if args.command == "check" and args.synthetic and args.lookup_costs is not None:
