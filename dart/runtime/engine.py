@@ -432,7 +432,7 @@ class DartEngine:
         with ExitStack() as cleanup:
             return self._generate(prompt_ids, config, cleanup)
 
-    def _generate(self, prompt_ids, config, cleanup: ExitStack) -> GenerationOutput:
+    def _generate(self, prompt_ids, config, cleanup: ExitStack, *, prefix=None) -> GenerationOutput:
         if self._closed:
             raise RuntimeError("engine is closed")
         # Accept a text prompt (docs/design.md §11) when a tokenizer exists.
@@ -504,7 +504,10 @@ class DartEngine:
             finish = getattr(drafter, "finish_request", None)
             if finish is not None:
                 cleanup.callback(finish)
-        state, logits = prefill_for_generation(target, prompt, config.max_new_tokens)
+        if prefix is None:
+            state, logits = prefill_for_generation(target, prompt, config.max_new_tokens)
+        else:
+            state, logits = cleanup.enter_context(prefix._prefill(target, prompt))
         if config.seed is not None:
             self._seed_drafters(config.seed)
         for d in self._all_drafters():
