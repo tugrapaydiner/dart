@@ -12,6 +12,8 @@ from pathlib import Path
 
 from dart import __version__
 
+_CPU_GRAPH_BACKENDS = ("cpu_graph", "buffered_cpu_graph")
+
 
 def _parser() -> argparse.ArgumentParser:
     from dart.cli_data import add_commands
@@ -32,9 +34,10 @@ def _parser() -> argparse.ArgumentParser:
                        help="verify blocks and trees without entropy in synthetic state checks")
     check.add_argument("--reference-scores", action="store_true",
                        help="check full and cached HF scores before each decode; requires --model")
-    check.add_argument("--execution", choices=("eager", "static", "cpu_graph"),
-                       help="select a backend with eager attention. Static requires --synthetic. Replay uses the saved backend by default")
-    bench.add_argument("--execution", choices=("eager", "cpu_graph"),
+    check.add_argument("--execution", choices=("eager", "static", *_CPU_GRAPH_BACKENDS),
+                       help="select a backend with eager attention. Static requires --synthetic and buffered_cpu_graph requires --model. "
+                            "Replay uses the saved backend by default")
+    bench.add_argument("--execution", choices=("eager", *_CPU_GRAPH_BACKENDS),
                        help="compare policies on the selected backend with eager attention")
     check.add_argument("--reduce", type=int, nargs="?", const=32, metavar="N",
                        help="shrink a state failure with 2-32 checks (default: 32); requires --synthetic --state")
@@ -189,11 +192,11 @@ def _run(args) -> int:
                 **{name: version(name) for name in ("torch", "transformers", "numpy", "PyYAML", "safetensors")},
             },
         }
-        if args.execution == "cpu_graph":
-            metadata["cpu_graph"] = {"setup_ms": engine.target.setup_ms}
+        if args.execution in _CPU_GRAPH_BACKENDS:
+            metadata[args.execution] = {"setup_ms": engine.target.setup_ms}
             if control is not None:
-                metadata["cpu_graph"]["norm_control_setup_ms"] = control.target.setup_ms
-            print(f"Prepared cpu_graph in {engine.target.setup_ms:.2f} ms.", file=sys.stderr)
+                metadata[args.execution]["norm_control_setup_ms"] = control.target.setup_ms
+            print(f"Prepared {args.execution} in {engine.target.setup_ms:.2f} ms.", file=sys.stderr)
         if args.command == "check":
             report = evaluate_corpus(engine, records, engine.default_decode_config, progress=progress,
                                      reference_target=control.target if control is not None else None,
@@ -284,6 +287,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--lookup-costs requires --model")
         if args.command == "check" and args.synthetic and args.reference_scores:
             raise ValueError("--reference-scores requires --model")
+        if args.command == "check" and args.synthetic and args.execution == "buffered_cpu_graph":
+            raise ValueError("--execution buffered_cpu_graph requires --model")
         if args.command == "check" and args.execution == "static" and not args.synthetic:
             raise ValueError("--execution static requires --synthetic")
         if args.command == "check" and args.state and not args.synthetic:

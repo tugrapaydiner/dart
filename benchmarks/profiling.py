@@ -207,7 +207,7 @@ def profile_methods(
     return {
         "scope": "separate diagnostic requests with synchronized phase barriers; excluded from headline latency",
         "prefill_scope": ("first forward, including CPU graph validation on target calls"
-                          if type(target) is CpuGraphTarget else
+                          if type(target) in _CPU_GRAPHS else
                           "first target model forward, including cache construction inside the model"),
         "decode_scope": "everything after that forward, including first-token selection and output decoding",
         "draft_verify_scope": "engine draft construction and verification calls; subsets of decode time, null for baselines without an engine",
