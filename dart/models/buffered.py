@@ -54,6 +54,34 @@ def _attention(attn, hidden, cos, sin, mask, live, share_kv_heads):
     return attn.o_proj(output.reshape(1, width, -1))
 
 
+def _move_tail(tail, path, aligned):
+    width = len(path) - aligned
+    first = path[aligned]
+    if first >= len(path) and path[-1] - first + 1 == width:
+        tail.narrow(-2, aligned, width).copy_(tail.narrow(-2, first, width))
+        return
+
+    runs = []
+    start = aligned
+    while start < len(path):
+        if len(runs) == 2:  # Gather before writing if we need more than two copies.
+            offsets = torch.tensor(path[aligned:], dtype=torch.long, device="cpu")
+            tail.narrow(-2, aligned, width).copy_(tail.index_select(-2, offsets))
+            return
+        limit = min(path[start], len(path))  # Stop the write before its first source row.
+        stop, step = start + 1, 1
+        if stop < limit:
+            step = path[stop] - path[start]
+            stop += 1
+            while stop < limit and path[stop] - path[stop - 1] == step:
+                stop += 1
+        runs.append((start, stop, step))
+        start = stop
+    for start, stop, step in runs:
+        rows = tail[..., path[start]:path[stop - 1] + 1:step, :]
+        tail.narrow(-2, start, stop - start).copy_(rows)
+
+
 class _CpuCache(ReplayCache):
     def __reduce__(self):
         raise TypeError("buffered CPU caches cannot be copied or serialized")
@@ -345,8 +373,10 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             if tree is None or type(keep_len) is not int or keep_len != tree[0]:
                 raise ValueError("expected the pending prefix of the current tree")
             parents = tree[1]
-            if state.seq_len != keep_len + len(parents) or type(path) not in (list, tuple):
+            if (state.seq_len != keep_len + len(parents) or type(path) not in (list, tuple)
+                    or len(path) > len(parents)):
                 raise ValueError("invalid tree tail")
+            path = tuple(path)
             previous, aligned = -1, 0
             for node in path:
                 if type(node) is not int or not 0 <= node < len(parents) or parents[node] != previous:
@@ -359,13 +389,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             try:
                 if aligned < len(path):
                     tail = storage[..., keep_len:state.seq_len, :]
-                    first, width = path[aligned], len(path) - aligned
-                    if first >= len(path) and previous - first + 1 == width:
-                        rows = tail.narrow(-2, first, width)  # One disjoint run can move directly.
-                    else:
-                        offsets = torch.tensor(path[aligned:], dtype=torch.long, device="cpu")
-                        rows = tail.index_select(-2, offsets)
-                    tail.narrow(-2, aligned, width).copy_(rows)
+                    _move_tail(tail, path, aligned)
                 state.cache.publish(end)
             except BaseException:
                 state._failed = True
