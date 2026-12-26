@@ -39,11 +39,18 @@ class PrefixSession:
 
     Set max_cached_tokens to the largest prompt plus output budget to reuse.
     Larger requests run fresh and leave the pinned prefix in place.
+
+    Set reuse_prompt=True to keep the last cached prompt's suffix IDs
+    in this session. Reuse extends up to the last shared input token,
+    which is replayed. Generated tokens never extend the match.
     """
 
-    def __init__(self, engine: DartEngine, prefix_ids, *, owner, max_cached_tokens: int | None = None):
+    def __init__(self, engine: DartEngine, prefix_ids, *, owner, max_cached_tokens: int | None = None,
+                 reuse_prompt: bool = False):
         if type(owner) is not object:
             raise ValueError("use a unique object() for the session owner")
+        if type(reuse_prompt) is not bool:
+            raise ValueError("reuse_prompt must be a boolean")
         if type(engine) is not DartEngine or type(engine.target) is not BufferedCpuGraphTarget:
             raise ValueError("prefix sessions require a buffered CPU engine")
         self._lock = Lock()
@@ -51,6 +58,8 @@ class PrefixSession:
         self._target = target = engine.target
         self._owner = owner
         self._prefix = _tokens(prefix_ids)
+        self._reuse_prompt = reuse_prompt
+        self._suffix = ()
         self._storage = None
         self._reused = 0
         with target._lock:
@@ -97,12 +106,19 @@ class PrefixSession:
 
         storage = self._storage
         start = keep if storage is not None else 0
+        suffix = tuple(prompt[keep + 1:]) if self._reuse_prompt else ()
+        if self._suffix:
+            for old, new in zip(self._suffix, suffix):
+                if old != new:
+                    break
+                start += 1  # Replay the last matching token.
         ids = target._ids(prompt[start:] if start else prompt)
         if storage is None:
             storage = target._allocate(self._capacity)
         cache = _CpuCache(storage, start, target._owner)
         state = TargetState(cache)
-        cache.bind(state, limit, pinned=keep)
+        cache.bind(state, limit, pinned=keep + len(suffix))
+        self._suffix = ()  # A failed append can overwrite the old suffix.
         try:
             scores = target._forward(state, ids, last_logits_only=True)[-1]
             self._storage = storage
@@ -118,6 +134,8 @@ class PrefixSession:
             del storage  # A saved traceback can outlive the request.
         if replaced:
             raise ValueError("prefix request cache was replaced")
+        if self._storage is not None:
+            self._suffix = suffix
 
     @contextmanager
     def _exclusive(self):
@@ -154,6 +172,7 @@ class PrefixSession:
             self._storage = self._model = self._graph = self._positions = None
             self._owner = self._engine = self._target = None
             self._prefix = []
+            self._suffix = ()
 
     def __enter__(self):
         if self._target is None:
