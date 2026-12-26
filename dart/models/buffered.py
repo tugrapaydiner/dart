@@ -140,6 +140,13 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         if DynamicCache.update is not _DYNAMIC_CACHE_UPDATE or DynamicLayer.update is not _DYNAMIC_LAYER_UPDATE:
             raise ValueError("CPU append requires native cache updates")
 
+    def _cache_bounds(self, prompt_len, max_new_tokens, max_tree_nodes):
+        if max_new_tokens is None:
+            return self._prepared_limit, self.capacity
+        limit = prompt_len + max(0, max_new_tokens - 1)  # The final output stays pending.
+        extra = max(0, min(self.max_tree_nodes, max_tree_nodes) - 1) if max_new_tokens >= 3 else 0
+        return limit, limit + extra  # One node already fits on the accepted path.
+
     @torch.inference_mode()
     def prefill(self, prompt_ids, cache=None, *, max_new_tokens=None, max_tree_nodes=0):
         """Reserve the full cache for open-ended calls, or size it once for a known output budget."""
@@ -150,11 +157,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             self.validate_generation(ids.size(1), 0 if max_new_tokens is None else max_new_tokens)
             if type(max_tree_nodes) is not int or max_tree_nodes < 0:
                 raise ValueError("max_tree_nodes must be a nonnegative integer")
-            limit, capacity = self._prepared_limit, self.capacity
-            if max_new_tokens is not None:
-                limit = ids.size(1) + max(0, max_new_tokens - 1)  # The final output stays pending.
-                extra = max(0, min(self.max_tree_nodes, max_tree_nodes) - 1) if max_new_tokens >= 3 else 0
-                capacity = limit + extra  # One node already fits on the accepted path.
+            limit, capacity = self._cache_bounds(ids.size(1), max_new_tokens, max_tree_nodes)
             state = TargetState(_CpuCache(self._allocate(capacity), 0, self._owner))
             state.cache.bind(state, limit)
             scores = self._run_model(state, input_ids=ids, last_logits_only=True)

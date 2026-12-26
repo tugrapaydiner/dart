@@ -36,9 +36,12 @@ class PrefixSession:
     Pass the same unique object() as owner on each call. Supply the entire
     prompt, including the prefix. The first match fills the cache. Later
     matches replay its final token and the new suffix. Close after use.
+
+    Set max_cached_tokens to the largest prompt plus output budget to reuse.
+    Larger requests run fresh and leave the pinned prefix in place.
     """
 
-    def __init__(self, engine: DartEngine, prefix_ids, *, owner):
+    def __init__(self, engine: DartEngine, prefix_ids, *, owner, max_cached_tokens: int | None = None):
         if type(owner) is not object:
             raise ValueError("use a unique object() for the session owner")
         if type(engine) is not DartEngine or type(engine.target) is not BufferedCpuGraphTarget:
@@ -53,6 +56,14 @@ class PrefixSession:
         with target._lock:
             target._check_ready()
             target.validate_prompt(self._prefix)
+            length = len(self._prefix)
+            budget = None
+            if max_cached_tokens is not None:
+                if type(max_cached_tokens) is not int or not length < max_cached_tokens <= target.context_limit:
+                    raise ValueError("max_cached_tokens must exceed the prefix length and fit the context")
+                budget = max_cached_tokens - length
+            nodes = target.max_tree_nodes if engine.verifier_name == "tree" else 0
+            self._limit, self._capacity = target._cache_bounds(length, budget, nodes)
             if any(t.is_inference() for t in target._model_tensors):
                 raise ValueError("prefix reuse requires versioned model tensors")
             self._graph, self._model = target._graph, target.model
@@ -78,29 +89,30 @@ class PrefixSession:
         if target is not self._target:
             raise ValueError("prefix belongs to a different target")
         keep = len(self._prefix) - 1
-        if not keep or prompt[:keep + 1] != self._prefix:
+        limit, required = target._cache_bounds(len(prompt), max_new_tokens, tree_nodes)
+        if (not keep or limit > self._limit or required > self._capacity
+                or prompt[:keep + 1] != self._prefix):
             yield prefill_for_generation(target, prompt, max_new_tokens, max_tree_nodes=tree_nodes)
             return
 
-        state = None
+        storage = self._storage
+        start = keep if storage is not None else 0
+        ids = target._ids(prompt[start:] if start else prompt)
+        if storage is None:
+            storage = target._allocate(self._capacity)
+        state = TargetState(_CpuCache(storage, start, target._owner))
+        state.cache.bind(state, limit)  # Spare session rows don't extend this request.
         try:
-            if self._storage is None:
-                state, scores = target.prefill(prompt)
-                self._storage = state.cache._buffer.tensor
-            else:
-                state = TargetState(_CpuCache(self._storage, keep, target._owner))
-                state.cache.bind(state)
-                ids = target._ids(prompt[keep:])
-                scores = target._forward(state, ids, last_logits_only=True)[-1]
-                self._reused = keep
+            scores = target._forward(state, ids, last_logits_only=True)[-1]
+            self._storage = storage
+            self._reused = start
             yield state, scores
         finally:
-            if state is not None:
-                cache = state.cache
-                if cache._buffer.exposed or cache._buffer.tensor is not self._storage or state.seq_len < keep:
-                    self._storage = None  # A caller may still hold a writable view.
-                state._failed = True
-                cache.storage = None
+            cache = state.cache
+            if cache._buffer.exposed or cache._buffer.tensor is not self._storage or state.seq_len < keep:
+                self._storage = None  # A caller may still hold a writable view.
+            state._failed = True
+            cache.storage = None
 
     @contextmanager
     def _exclusive(self):
