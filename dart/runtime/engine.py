@@ -504,10 +504,11 @@ class DartEngine:
             finish = getattr(drafter, "finish_request", None)
             if finish is not None:
                 cleanup.callback(finish)
+        tree_nodes = config.max_tree_nodes if self.verifier_name == "tree" or self.scheduler is not None else 0
         if prefix is None:
-            state, logits = prefill_for_generation(target, prompt, config.max_new_tokens)
+            state, logits = prefill_for_generation(target, prompt, config.max_new_tokens, max_tree_nodes=tree_nodes)
         else:
-            state, logits = cleanup.enter_context(prefix._prefill(target, prompt))
+            state, logits = cleanup.enter_context(prefix._prefill(target, prompt, config.max_new_tokens, tree_nodes))
         if config.seed is not None:
             self._seed_drafters(config.seed)
         for d in self._all_drafters():

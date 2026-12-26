@@ -35,11 +35,13 @@ def _attention(attn, hidden, cos, sin, mask, live):
 
 
 class _CpuCache(ReplayCache):
-    def bind(self, state):
+    def bind(self, state, limit=None):
         self.tree = None
         self._valid_length = self.length
         self._state = weakref.ref(state)
         self._allocation = self._buffer.tensor.data_ptr()
+        self._capacity = self._buffer.tensor.size(-2)
+        self._limit = self._capacity if limit is None else limit
         self._buffer.exposed = False
 
     @ReplayCache.storage.getter
@@ -57,10 +59,11 @@ class _CpuCache(ReplayCache):
         if self.owner is not owner or self._state() is not state:
             raise ValueError("cache belongs to another request or target")
         tensor = self._buffer.tensor
-        if (type(tensor) is not torch.Tensor or tensor.shape != shape or tensor.device.type != "cpu"
+        if (type(tensor) is not torch.Tensor or not 0 < self._limit <= self._capacity <= shape[-2]
+                or tensor.shape != (*shape[:-2], self._capacity, shape[-1]) or tensor.device.type != "cpu"
                 or tensor.dtype != torch.float32 or not tensor.transpose(-3, -2).is_contiguous()
                 or tensor.data_ptr() != self._allocation or type(self.length) is not int
-                or self.length != self._valid_length or not 0 <= self.length <= shape[-2]):
+                or self.length != self._valid_length or not 0 <= self.length <= self._capacity):
             raise ValueError("invalid CPU cache storage")
         return tensor
 
@@ -134,16 +137,26 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             raise ValueError("CPU append requires native cache updates")
 
     @torch.inference_mode()
-    def prefill(self, prompt_ids, cache=None):
+    def prefill(self, prompt_ids, cache=None, *, max_new_tokens=None, max_tree_nodes=0):
+        """Reserve the full cache for open-ended calls, or size it once for a known output budget."""
         if cache is not None:
             raise ValueError("buffered CPU prefill requires a fresh cache")
         with self._lock:
             ids = self._ids(prompt_ids)
-            self.validate_generation(ids.size(1), 0)
-            state = TargetState(_CpuCache(self._allocate(self.capacity), 0, self._owner))
-            state.cache.bind(state)
+            self.validate_generation(ids.size(1), 0 if max_new_tokens is None else max_new_tokens)
+            if type(max_tree_nodes) is not int or max_tree_nodes < 0:
+                raise ValueError("max_tree_nodes must be a nonnegative integer")
+            limit, capacity = self._prepared_limit, self.capacity
+            if max_new_tokens is not None:
+                limit = ids.size(1) + max(0, max_new_tokens - 1)  # The final output stays pending.
+                extra = max(0, min(15, max_tree_nodes) - 1) if max_new_tokens >= 3 else 0
+                capacity = limit + extra  # One node already fits on the accepted path.
+            state = TargetState(_CpuCache(self._allocate(capacity), 0, self._owner))
+            state.cache.bind(state, limit)
             scores = self._run_model(state, input_ids=ids, last_logits_only=True)
             return state, scores[-1]
+
+    _sized_prefill = prefill  # Custom prefill methods keep their own calling convention.
 
     def _storage(self, state):
         state._check_usable()
@@ -156,7 +169,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
             return "cache"
         if size > 16 and not last_logits_only:
             return "width"
-        if state.seq_len + size > self.capacity:
+        if state.seq_len + size > state.cache._capacity:
             return "context"
         if mask is not None and mask.ndim != 4:
             return "mask"
@@ -192,8 +205,10 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
                 raise ValueError(f"unsupported buffered CPU block: {reason}")
             start = state.seq_len
             end = start + size
+            positions = kwargs.get("position_ids")
+            if end > state.cache._limit and (positions is None or positions.max().item() >= state.cache._limit):
+                raise ValueError("block exceeds the request context limit")
             try:
-                positions = kwargs.get("position_ids")
                 if positions is None:
                     positions = self._positions[None, start:end]
                     mask = self._bias(positions, end)

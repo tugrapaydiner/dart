@@ -516,9 +516,12 @@ def _greedy_rollout(target, state, logits: Tensor, limit: int) -> list[int]:
 
 @torch.inference_mode()
 def prefill_for_generation(
-    target: TargetModel, prompt_ids: list[int] | Tensor, max_new_tokens: int
+    target: TargetModel, prompt_ids: list[int] | Tensor, max_new_tokens: int, *, max_tree_nodes: int = 0
 ) -> tuple[TargetState | None, Tensor]:
-    """Keep the prompt cache only if the native target can use it in a later round."""
+    """Let a native prefill size its cache for this request."""
+    sized = getattr(type(target), "_sized_prefill", None)
+    if sized is not None and _native_method(target.prefill, target, sized):
+        return target.prefill(prompt_ids, max_new_tokens=max_new_tokens, max_tree_nodes=max_tree_nodes)
     if (
         max_new_tokens == 1 and type(target) is TargetModel and target.dtype == torch.float32
         and target._native_cpu_llama() and _native_method(target.prefill, target, _TARGET_PREFILL)

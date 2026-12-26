@@ -11,7 +11,7 @@ from dart.drafters.adaptive_lookup import AdaptiveLookupDrafter
 from dart.drafters.base import NullDrafter
 from dart.drafters.ngram import NGramDrafter
 from dart.models.buffered import BufferedCpuGraphTarget, _CpuCache
-from dart.models.target import TargetState
+from dart.models.target import TargetState, prefill_for_generation
 from dart.runtime.engine import DartEngine
 from dart.runtime.types import DecodeConfig, GenerationOutput
 
@@ -74,12 +74,12 @@ class PrefixSession:
             raise ValueError("prefix sessions support greedy and prompt lookup decoding")
 
     @contextmanager
-    def _prefill(self, target, prompt):
+    def _prefill(self, target, prompt, max_new_tokens, tree_nodes):
         if target is not self._target:
             raise ValueError("prefix belongs to a different target")
         keep = len(self._prefix) - 1
         if not keep or prompt[:keep + 1] != self._prefix:
-            yield target.prefill(prompt)
+            yield prefill_for_generation(target, prompt, max_new_tokens, max_tree_nodes=tree_nodes)
             return
 
         state = None
