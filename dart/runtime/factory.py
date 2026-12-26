@@ -43,17 +43,18 @@ from dart.runtime.time_scheduler import CostTableScheduler, TimeScheduler
 
 def build_target(spec: dict) -> TargetModel:
     execution = spec.get("execution", "eager")
-    if execution not in ("eager", "cpu_graph", "static", "cuda_graph"):
-        raise ValueError("target execution must be eager, cpu_graph, static or cuda_graph")
+    cpu_graph = execution in ("cpu_graph", "buffered_cpu_graph")
+    if not cpu_graph and execution not in ("eager", "static", "cuda_graph"):
+        raise ValueError("target execution must be eager, cpu_graph, buffered_cpu_graph, static or cuda_graph")
     capture_predictions = spec.get("capture_predictions", False)
     if type(capture_predictions) is not bool:
         raise ValueError("capture_predictions must be a boolean")
-    if capture_predictions and execution in ("eager", "cpu_graph"):
+    if capture_predictions and (cpu_graph or execution == "eager"):
         raise ValueError("captured predictions require static or cuda_graph execution")
     greedy_chunks = spec.get("greedy_chunk_sizes", ())
     if isinstance(greedy_chunks, list):
         greedy_chunks = tuple(greedy_chunks)
-    if execution == "cpu_graph":
+    if cpu_graph:
         if (spec.get("device", "cpu") != "cpu" or spec.get("precision", "fp32") != "fp32"
                 or spec.get("attn_implementation", "eager") != "eager"):
             raise ValueError("CPU graph requires device=cpu, precision=fp32 and eager attention")
@@ -61,6 +62,10 @@ def build_target(spec: dict) -> TargetModel:
             spec.get(name) is not None for name in ("cache_capacity", "max_block_tokens", "replay_block_sizes")
         ):
             raise ValueError("CPU graph does not use static cache or replay size settings")
+        if execution == "buffered_cpu_graph":
+            from dart.models.buffered import BufferedCpuGraphTarget
+
+            return BufferedCpuGraphTarget(_build_target(spec))
         from dart.models.cpu_graph import CpuGraphTarget
 
         return CpuGraphTarget(_build_target(spec))

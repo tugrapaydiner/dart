@@ -16,9 +16,10 @@ def supra_config(model_path: str | Path, device: str = "cpu", *, native_rms_norm
     """Build a local Supra-50M preset. Explicit backends and priced lookup use eager attention."""
     if not isinstance(device, str) or not re.fullmatch(r"cpu|cuda(?::(?:0|[1-9][0-9]*))?", device):
         raise ValueError("Supra presets support cpu or cuda")
-    if execution not in (None, "eager", "cpu_graph"):
-        raise ValueError("execution must be eager or cpu_graph")
-    if execution == "cpu_graph" and device != "cpu":
+    cpu_graph = execution in ("cpu_graph", "buffered_cpu_graph")
+    if not cpu_graph and execution not in (None, "eager"):
+        raise ValueError("execution must be eager, cpu_graph or buffered_cpu_graph")
+    if cpu_graph and device != "cpu":
         raise ValueError("CPU graph requires device=cpu")
     if type(native_rms_norm) is not bool:
         raise ValueError("native_rms_norm must be a boolean")
@@ -40,7 +41,7 @@ def supra_config(model_path: str | Path, device: str = "cpu", *, native_rms_norm
         "lanes": {"ngram": {"max_ngram": 4, "min_ngram": 1}},
         "decode": {"max_new_tokens": 32, "draft_len": 4},
     }
-    if execution == "cpu_graph":
+    if cpu_graph:
         config["target"]["execution"] = execution
     if policy == "adaptive_lookup":
         from dart.drafters.adaptive_lookup import lookup_cost_tables
