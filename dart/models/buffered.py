@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import weakref
+from types import SimpleNamespace
 
 import torch
 from transformers.cache_utils import DynamicCache, DynamicLayer
@@ -29,7 +30,7 @@ def _single_thread_fp32():
     return torch.get_num_threads() == 1 and torch.get_float32_matmul_precision() == "highest"
 
 
-def _attention(attn, hidden, cos, sin, mask, live):
+def _attention(attn, hidden, cos, sin, mask, live, share_kv_heads):
     width = hidden.size(1)
     shape = (1, width, -1, attn.head_dim)
     query = attn.q_proj(hidden).view(shape).transpose(1, 2)
@@ -43,7 +44,13 @@ def _attention(attn, hidden, cos, sin, mask, live):
         torch.addmm(projection.bias, hidden[0], projection.weight.t(), out=dest)
     query = query * cos + rotate_half(query) * sin
     torch.add(key * cos, rotate_half(key) * sin, out=keys[..., -width:, :])
-    output, _ = eager_attention_forward(attn, query, keys, values, mask, scaling=attn.scaling)
+    if share_kv_heads and attn.num_key_value_groups == 2:
+        direct = SimpleNamespace(num_key_value_groups=1, training=attn.training)
+        even, _ = eager_attention_forward(direct, query[:, ::2], keys, values, mask, scaling=attn.scaling)
+        odd, _ = eager_attention_forward(direct, query[:, 1::2], keys, values, mask, scaling=attn.scaling)
+        output = torch.stack((even, odd), dim=3)  # Restore head order without expanding KV.
+    else:
+        output, _ = eager_attention_forward(attn, query, keys, values, mask, scaling=attn.scaling)
     return attn.o_proj(output.reshape(1, width, -1))
 
 
@@ -88,6 +95,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     most 16 rows. Commit or discard a packed tree before appending again.
     One-thread FP32 uses a position table for 16- and 64-wide heads.
     Set cache_rope=False to recompute the default rotations each call.
+    With two queries per KV head, share_kv_heads=False restores KV expansion.
     """
 
     execution_backend = "buffered_cpu_graph"
@@ -95,9 +103,12 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     max_tree_nodes = _BLOCK_ROWS - 1  # One row holds the pending token.
     _prepared_limit = 1024
 
-    def __init__(self, target: TargetModel, *, cache_rope: bool = True):
+    def __init__(self, target: TargetModel, *, cache_rope: bool = True, share_kv_heads: bool = True):
         if type(cache_rope) is not bool:
             raise ValueError("cache_rope must be a boolean")
+        if type(share_kv_heads) is not bool:
+            raise ValueError("share_kv_heads must be a boolean")
+        self._share_kv_heads = share_kv_heads
         self._cache_rope = cache_rope
         self._rope = None
         super().__init__(target)
@@ -121,12 +132,13 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         self._shape = torch.Size((self._depth, 2, 1, cfg.num_key_value_heads, self.capacity, cfg.head_dim))
         if self._shape.numel() * 4 > 256 * 1024**2:
             raise ValueError("CPU cache exceeds 256 MiB")
+        share = self._share_kv_heads and cfg.num_key_value_heads > 1  # A single head already broadcasts.
 
         def append(hidden, cos, sin, mask, live):
             cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
             for index, layer in enumerate(model.layers):
                 x = layer.input_layernorm(hidden)
-                hidden = hidden + _attention(layer.self_attn, x, cos, sin, mask, live[index])
+                hidden = hidden + _attention(layer.self_attn, x, cos, sin, mask, live[index], share)
                 hidden = hidden + layer.mlp(layer.post_attention_layernorm(hidden))
             return model.norm(hidden)
 
