@@ -100,19 +100,24 @@ class PrefixSession:
         ids = target._ids(prompt[start:] if start else prompt)
         if storage is None:
             storage = target._allocate(self._capacity)
-        state = TargetState(_CpuCache(storage, start, target._owner))
-        state.cache.bind(state, limit)  # Spare session rows don't extend this request.
+        cache = _CpuCache(storage, start, target._owner)
+        state = TargetState(cache)
+        cache.bind(state, limit, pinned=keep)
         try:
             scores = target._forward(state, ids, last_logits_only=True)[-1]
             self._storage = storage
             self._reused = start
             yield state, scores
         finally:
-            cache = state.cache
-            if cache._buffer.exposed or cache._buffer.tensor is not self._storage or state.seq_len < keep:
+            replaced = getattr(state, "cache", None) is not cache
+            if (replaced or cache._buffer.exposed
+                    or cache._buffer.tensor is not self._storage or state.seq_len < keep):
                 self._storage = None  # A caller may still hold a writable view.
             state._failed = True
-            cache.storage = None
+            cache.storage = None  # Release only the cache this request borrowed.
+            del storage  # A saved traceback can outlive the request.
+        if replaced:
+            raise ValueError("prefix request cache was replaced")
 
     @contextmanager
     def _exclusive(self):

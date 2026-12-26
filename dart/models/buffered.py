@@ -55,8 +55,12 @@ def _attention(attn, hidden, cos, sin, mask, live, share_kv_heads):
 
 
 class _CpuCache(ReplayCache):
-    def bind(self, state, limit=None):
+    def __reduce__(self):
+        raise TypeError("buffered CPU caches cannot be copied or serialized")
+
+    def bind(self, state, limit=None, *, pinned=0):
         self.tree = None
+        self._pinned = pinned
         self._valid_length = self.length
         self._state = weakref.ref(state)
         self._allocation = self._buffer.tensor.data_ptr()
@@ -93,6 +97,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
 
     Accepts fresh prefills, up to 1024 logical positions and blocks of at
     most 16 rows. Commit or discard a packed tree before appending again.
+    The cache belongs to one request and cannot be copied or serialized.
     One-thread FP32 uses a position table for 16- and 64-wide heads.
     Set cache_rope=False to recompute the default rotations each call.
     With two queries per KV head, share_kv_heads=False restores KV expansion.
@@ -312,6 +317,8 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         with self._lock:
             self._check_ready()
             self._storage(state)
+            if type(length) is int and 0 <= length < state.cache._pinned:
+                raise ValueError("cannot crop the pinned prefix")
             tree = state.cache.tree
             if tree is not None and type(length) is int and length > tree[0]:
                 raise ValueError("select a tree path before keeping draft rows")
