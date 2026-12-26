@@ -56,12 +56,14 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     """
 
     execution_backend = "buffered_cpu_graph"
+    _prepared_limit = 1024
 
     def _prepare(self):
         self._owner = object()
         model = self.model.model
         cfg = self.model.config
-        self.capacity = len(self._positions) + 15  # Parallel branches can exceed logical depth.
+        self._prepared_limit = len(self._positions)
+        self.capacity = self._prepared_limit + 15  # Parallel branches can exceed logical depth.
         self._shape = torch.Size((self._depth, 2, 1, cfg.num_key_value_heads, self.capacity, cfg.head_dim))
         if self._shape.numel() * 4 > 256 * 1024**2:
             raise ValueError("CPU cache exceeds 256 MiB")
@@ -94,7 +96,12 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
 
     @property
     def context_limit(self):
-        return min(1024, super().context_limit)
+        return min(self._prepared_limit, super().context_limit)
+
+    def _check_context_length(self, length):
+        limit = self.context_limit
+        if length > limit:
+            raise ValueError(f"sequence length {length} exceeds buffered context limit {limit}")
 
     def _check_ready(self):
         super()._check_ready()
