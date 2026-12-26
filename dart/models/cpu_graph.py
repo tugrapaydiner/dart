@@ -93,6 +93,8 @@ class CpuGraphTarget(_ReplayTarget):
         if self._closed:
             raise RuntimeError("CPU graph target is closed")
         self._check_model()
+        if self.model.model.embed_tokens.max_norm is not None:
+            raise ValueError("CPU graph requires max_norm=None because lookup can change embedding weights")
         if any(
             getattr(module, registry).get(name) is not t  # Same storage can have a new version counter.
             or (version is not None and t._version != version)
