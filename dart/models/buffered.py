@@ -96,6 +96,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     One-thread FP32 uses a position table for 16- and 64-wide heads.
     Set cache_rope=False to recompute the default rotations each call.
     With two queries per KV head, share_kv_heads=False restores KV expansion.
+    Set cache_mask=False to rebuild the causal mask for each short block.
     """
 
     execution_backend = "buffered_cpu_graph"
@@ -103,19 +104,25 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
     max_tree_nodes = _BLOCK_ROWS - 1  # One row holds the pending token.
     _prepared_limit = 1024
 
-    def __init__(self, target: TargetModel, *, cache_rope: bool = True, share_kv_heads: bool = True):
+    def __init__(self, target: TargetModel, *, cache_rope: bool = True, share_kv_heads: bool = True,
+                 cache_mask: bool = True):
         if type(cache_rope) is not bool:
             raise ValueError("cache_rope must be a boolean")
         if type(share_kv_heads) is not bool:
             raise ValueError("share_kv_heads must be a boolean")
+        if type(cache_mask) is not bool:
+            raise ValueError("cache_mask must be a boolean")
         self._share_kv_heads = share_kv_heads
         self._cache_rope = cache_rope
+        self._cache_mask = cache_mask
+        self._causal = None
         self._rope = None
         super().__init__(target)
 
     def close(self):
         with self._lock:
             self._rope = None
+            self._causal = None
             super().close()
 
     def _allocate(self, capacity):
@@ -132,6 +139,8 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         self._shape = torch.Size((self._depth, 2, 1, cfg.num_key_value_heads, self.capacity, cfg.head_dim))
         if self._shape.numel() * 4 > 256 * 1024**2:
             raise ValueError("CPU cache exceeds 256 MiB")
+        if self._cache_mask:
+            self._causal = self._bias(self._positions[None, -_BLOCK_ROWS:], self._prepared_limit)
         share = self._share_kv_heads and cfg.num_key_value_heads > 1  # A single head already broadcasts.
 
         def append(hidden, cos, sin, mask, live):
@@ -183,6 +192,12 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
         super()._check_ready()
         if DynamicCache.update is not _DYNAMIC_CACHE_UPDATE or DynamicLayer.update is not _DYNAMIC_LAYER_UPDATE:
             raise ValueError("CPU append requires native cache updates")
+
+    def _linear_mask(self, positions, end):
+        width = positions.size(1)
+        if self._causal is not None and width <= _BLOCK_ROWS:
+            return self._causal[..., -width:, -end:]  # The last query sees every live key.
+        return self._bias(positions, end)
 
     def _rotations(self, hidden, positions, start):
         rotary = self.model.model.rotary_emb
@@ -275,7 +290,7 @@ class BufferedCpuGraphTarget(CpuGraphTarget):
                 linear = positions is None
                 if linear:
                     positions = self._positions[None, start:end]
-                    mask = self._bias(positions, end)
+                    mask = self._linear_mask(positions, end)
                 model = self.model.model
                 hidden = model.embed_tokens(ids)
                 cos, sin = self._rotations(hidden, positions, start if linear else None)
