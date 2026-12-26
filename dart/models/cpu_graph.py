@@ -78,7 +78,12 @@ class CpuGraphTarget(_ReplayTarget):
         self._forwards = {type(m): type(m).forward for m in self._modules}
         self._depth = len(layers)
         self._bind_model()
-        self._versions = tuple((t, t._version) for t in self._model_tensors if not t.is_inference())
+        self._versions = tuple(
+            (module, registry, name, t, None if t.is_inference() else t._version)
+            for module in self._modules
+            for registry in ("_parameters", "_buffers")
+            for name, t in getattr(module, registry).items() if t is not None
+        )
         self._check_ready()
         self._positions = torch.arange(min(1024, self.context_limit), device="cpu")
         self._graph = self._prepare()
@@ -88,7 +93,11 @@ class CpuGraphTarget(_ReplayTarget):
         if self._closed:
             raise RuntimeError("CPU graph target is closed")
         self._check_model()
-        if any(t._version != version for t, version in self._versions):
+        if any(
+            getattr(module, registry).get(name) is not t  # Same storage can have a new version counter.
+            or (version is not None and t._version != version)
+            for module, registry, name, t, version in self._versions
+        ):
             raise ValueError("model weights changed; prepare a new CPU graph")
         if (not self._native_cpu_llama() or self.model.config._attn_implementation != "eager"
                 or torch.is_autocast_enabled("cpu") or self.model.config.num_hidden_layers != self._depth
